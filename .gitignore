@@ -1,0 +1,25 @@
+# Local secrets & session data
+.env
+.env.*
+backend/.weltrade_credentials.json
+backend/weltrade_profile/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Node / Frontend build
+frontend/node_modules/
+frontend/dist/
+frontend/dist-ssr/
+*.local
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+Thumbs.db
