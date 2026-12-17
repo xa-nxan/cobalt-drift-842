@@ -1,17 +1,29 @@
 import { useState, useCallback, useEffect, useRef } from 'react';
+import type { IChartApi } from 'lightweight-charts';
 import ChartComponent, { type CandleAccuracy } from './ChartComponent';
 import PyramidModal from './PyramidModal';
 import WeltradeSafeModal from './WeltradeSafeModal';
 import EditOrderModal from './EditOrderModal';
+import ReplayBar from './ReplayBar';
+import TickDataModal, { type CatalogSymbol } from './TickDataModal';
+import ReplayCrosscheckModal from './ReplayCrosscheckModal';
+import ThemePickerModal from './ThemePickerModal';
+import {
+  type ChartAppearanceTheme,
+  loadSavedTheme,
+  saveTheme,
+  applyCssVariables,
+} from './chartThemes';
 import './theme.css';
 import {
   Search, Plus, ChevronDown, Settings, Maximize2, Camera,
-  RotateCcw, RotateCw, Bookmark, Bell, BarChart2,
+  Bookmark, Bell,
   TrendingUp, Square, Minus, MousePointer2,
   ArrowUpRight, Magnet,
-  Lock, Eye, Trash2, X, Clock,
+  Lock, Eye, EyeOff, Trash2, X, Clock,
   MoreHorizontal, LayoutGrid, Activity,
-  Shield, Edit3, Cloud, Columns, Volume2, Target, Award, Zap, RefreshCw
+  Shield, Edit3, Cloud, Columns, Volume2, Target, Award, Zap, RefreshCw,
+  Scissors, Database, Palette
 } from 'lucide-react';
 
 export interface SymbolItem {
@@ -428,6 +440,382 @@ export default function App() {
   const [soundAlertsEnabled, setSoundAlertsEnabled] = useState(() => {
     return localStorage.getItem('weltrade_sound_alerts') !== 'false';
   });
+  const [alertToasts, setAlertToasts] = useState<AlertToast[]>([]);
+  const [triggeredAlerts, setTriggeredAlerts] = useState<TriggeredAlert[]>([]);
+
+  // Drawing Rail Controls (Lock All, Hide All, Clear All, Dual-Pane Sync)
+  const [drawingsLocked, setDrawingsLocked] = useState(false);
+  const [drawingsHidden, setDrawingsHidden] = useState(false);
+  const [drawingsSyncVersion, setDrawingsSyncVersion] = useState(0);
+  const [clearDrawingsTrigger, setClearDrawingsTrigger] = useState(0);
+
+  // TICK-ACCURATE REPLAY ENGINE & PAPER BROKER STATE
+  const [isReplayMode, setIsReplayMode] = useState(false);
+  const [tickDataModalOpen, setTickDataModalOpen] = useState(false);
+  const [crosscheckModalOpen, setCrosscheckModalOpen] = useState(false);
+  const [chartTheme, setChartTheme] = useState<ChartAppearanceTheme>(() => loadSavedTheme());
+  const [themeModalOpen, setThemeModalOpen] = useState(false);
+  const mainChartApiRef = useRef<IChartApi | null>(null);
+  const [tickCatalog, setTickCatalog] = useState<CatalogSymbol[]>([]);
+  const [replayBars, setReplayBars] = useState<any[]>([]);
+  const [replayHtfBars, setReplayHtfBars] = useState<any[]>([]);
+  const [replaySnapshotSeq, setReplaySnapshotSeq] = useState(0);
+  const [replayTickUpdate, setReplayTickUpdate] = useState<{ seq: number; candles: any[]; cursorMsc: number; bid: number; ask: number } | null>(null);
+  const [replayHtfTickUpdate, setReplayHtfTickUpdate] = useState<{ seq: number; candles: any[]; cursorMsc: number; bid: number; ask: number } | null>(null);
+  const [replayCursorMsc, setReplayCursorMsc] = useState<number>(0);
+  const [replayEarliestMsc, setReplayEarliestMsc] = useState<number>(0);
+  const [replayLatestMsc, setReplayLatestMsc] = useState<number>(0);
+  const [replayIsPlaying, setReplayIsPlaying] = useState(false);
+  const [replayPlaybackMode, setReplayPlaybackMode] = useState<'ticks' | 'bars'>('ticks');
+  const [replaySpeed, setReplaySpeed] = useState<number>(10);
+  const [replayCutArmed, setReplayCutArmed] = useState(false);
+  const [replayBidAsk, setReplayBidAsk] = useState<{ bid: number; ask: number }>({ bid: 0, ask: 0 });
+  const [replayAccuracyPct, setReplayAccuracyPct] = useState<number>(100);
+  const [replayVerifiedBarsTotal, setReplayVerifiedBarsTotal] = useState<number>(0);
+  const [replayHasData, setReplayHasData] = useState<boolean>(false);
+
+  const [replayAccount, setReplayAccount] = useState<AccountInfo>({
+    login: 99999999, name: 'REPLAY SIMULATOR', server: 'Weltrade-TickReplay',
+    currency: 'USD', leverage: 10000, trade_allowed: true,
+    balance: 1000, equity: 1000, margin: 0, margin_free: 1000, profit: 0,
+    terminal_connected: true
+  });
+  const [replayPositions, setReplayPositions] = useState<MT5Position[]>([]);
+  const [replayOrders, setReplayOrders] = useState<MT5PendingOrder[]>([]);
+  const [replayHistory, setReplayHistory] = useState<any[]>([]);
+  const [replayGuardianEnabled, setReplayGuardianEnabled] = useState(false);
+
+  const replayWsRef = useRef<WebSocket | null>(null);
+  const replayTickSeqRef = useRef<number>(0);
+  const isReplayModeRef = useRef(isReplayMode);
+  isReplayModeRef.current = isReplayMode;
+  const replayCursorRef = useRef(replayCursorMsc);
+  replayCursorRef.current = replayCursorMsc;
+  const timeframeRef = useRef(timeframe);
+  timeframeRef.current = timeframe;
+  const htfTimeframeRef = useRef(htfTimeframe);
+  htfTimeframeRef.current = htfTimeframe;
+  const layoutModeRef = useRef(layoutMode);
+  layoutModeRef.current = layoutMode;
+  const symbolRef = useRef(symbol);
+  symbolRef.current = symbol;
+
+  const getMinDrawingStartSec = useCallback((sym: string, anchorSec: number): number | undefined => {
+    try {
+      const saved = localStorage.getItem(`drawings_${sym}`);
+      if (!saved) return undefined;
+      const arr = JSON.parse(saved);
+      if (!Array.isArray(arr) || arr.length === 0) return undefined;
+      let earliest = Infinity;
+      for (const d of arr) {
+        if (Array.isArray(d?.points)) {
+          for (const pt of d.points) {
+            const t = Number(pt?.time);
+            if (Number.isFinite(t) && t > 1_000_000_000 && t <= anchorSec && (anchorSec - t) <= 86400 * 60) {
+              if (t < earliest) earliest = t;
+            }
+          }
+        }
+      }
+      return Number.isFinite(earliest) ? Math.floor(earliest) : undefined;
+    } catch { return undefined; }
+  }, []);
+
+  const applyReplayBrokerSnapshot = useCallback((broker: any) => {
+    if (!broker) return;
+    if (broker.account) setReplayAccount(broker.account);
+    if (Array.isArray(broker.positions)) setReplayPositions(broker.positions);
+    if (Array.isArray(broker.orders)) setReplayOrders(broker.orders);
+    if (Array.isArray(broker.history)) setReplayHistory(broker.history);
+    if (typeof broker.guardian_enabled === 'boolean') setReplayGuardianEnabled(broker.guardian_enabled);
+
+    if (Array.isArray(broker.events) && broker.events.length > 0) {
+      for (const ev of broker.events) {
+        if (ev.kind === 'fill') {
+          if (soundAlertsEnabled) playOrderFilledAudio();
+          setAlertToasts(prev => [{
+            id: Date.now() + Math.random(),
+            title: '⚡ REPLAY ORDER FILLED',
+            message: `#${ev.ticket} ${ev.symbol} • ${String(ev.type || '').toUpperCase()} ${Number(ev.volume || 0).toFixed(2)} @ ${Number(ev.price || 0).toFixed(2)}`,
+            time: new Date((ev.time || 0) * 1000).toISOString().slice(11, 19) + ' UTC',
+            type: 'success'
+          }, ...prev.slice(0, 4)]);
+        } else if (ev.kind === 'tp') {
+          if (soundAlertsEnabled) playChime();
+          setAlertToasts(prev => [{
+            id: Date.now() + Math.random(),
+            title: '🎯 REPLAY TP / PROFIT HIT',
+            message: `#${ev.ticket} ${ev.symbol} • +$${Number(ev.profit || 0).toFixed(2)} (${ev.comment || 'TP'})`,
+            time: new Date((ev.time || 0) * 1000).toISOString().slice(11, 19) + ' UTC',
+            type: 'success'
+          }, ...prev.slice(0, 4)]);
+        } else if (ev.kind === 'sl') {
+          if (soundAlertsEnabled) playTone(320, 'sine', 0.25);
+          setAlertToasts(prev => [{
+            id: Date.now() + Math.random(),
+            title: '🛑 REPLAY POSITION CLOSED',
+            message: `#${ev.ticket} ${ev.symbol} • $${Number(ev.profit || 0).toFixed(2)} (${ev.comment || 'SL'})`,
+            time: new Date((ev.time || 0) * 1000).toISOString().slice(11, 19) + ' UTC',
+            type: 'danger'
+          }, ...prev.slice(0, 4)]);
+        }
+      }
+    }
+  }, [soundAlertsEnabled]);
+
+  const sendReplayWs = useCallback((payload: Record<string, any>) => {
+    const ws = replayWsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+      return true;
+    }
+    return false;
+  }, []);
+
+  const fetchReplayBrokerState = useCallback(async () => {
+    try {
+      const res = await fetch('http://127.0.0.1:8002/api/replay/broker/state');
+      if (res.ok) applyReplayBrokerSnapshot(await res.json());
+    } catch {}
+  }, [applyReplayBrokerSnapshot]);
+
+  const refreshTickCatalog = useCallback(async () => {
+    try {
+      const res = await fetch('http://127.0.0.1:8002/api/ticks/catalog');
+      if (res.ok) {
+        const d = await res.json();
+        setTickCatalog(d.symbols || []);
+      }
+    } catch {}
+  }, []);
+
+  useEffect(() => { refreshTickCatalog(); }, [refreshTickCatalog]);
+
+  useEffect(() => {
+    applyCssVariables(chartTheme);
+    saveTheme(chartTheme);
+  }, [chartTheme]);
+
+  const handleTakeChartSnapshot = useCallback(() => {
+    try {
+      const canvas = mainChartApiRef.current?.takeScreenshot();
+      if (!canvas) return;
+      const url = canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `weltrade-${symbol}-${timeframe}-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.png`;
+      a.click();
+      setAlertToasts(prev => [{
+        id: Date.now(),
+        title: 'Chart Snapshot Saved',
+        message: `${symbol.replace(/_/g, ' ')} · ${timeframe} exported as PNG.`,
+        time: new Date().toLocaleTimeString(),
+        type: 'success'
+      }, ...prev.slice(0, 3)]);
+    } catch (e) {
+      console.warn('Snapshot failed', e);
+    }
+  }, [symbol, timeframe]);
+
+  useEffect(() => {
+    if (!isReplayMode) {
+      if (replayWsRef.current) {
+        try { replayWsRef.current.close(); } catch {}
+        replayWsRef.current = null;
+      }
+      setReplayIsPlaying(false);
+      setReplayCutArmed(false);
+      return;
+    }
+
+    let isMounted = true;
+    let reconnectTimer: any = null;
+
+    const connectReplayWs = () => {
+      if (!isMounted) return;
+      const ws = new WebSocket('ws://127.0.0.1:8002/ws/replay');
+      replayWsRef.current = ws;
+
+      ws.onopen = () => {
+        if (!isMounted) return;
+        const curSym = symbolRef.current;
+        const curTf = timeframeRef.current;
+        const curHtf = layoutModeRef.current === 'dual' ? htfTimeframeRef.current : null;
+        const anchorMsc = replayCursorRef.current > 0 ? replayCursorRef.current : undefined;
+        ws.send(JSON.stringify({
+          action: 'attach', symbol: curSym, timeframe: curTf, htf_timeframe: curHtf,
+          cursor_msc: anchorMsc,
+          min_start_sec: anchorMsc ? getMinDrawingStartSec(curSym, Math.floor(anchorMsc / 1000)) : undefined,
+        }));
+      };
+
+      ws.onmessage = (event) => {
+        if (!isMounted) return;
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === 'replay_snapshot') {
+            const bars = Array.isArray(msg.bars) ? msg.bars : [];
+            setReplayBars(bars);
+            if (Array.isArray(msg.htf_bars)) setReplayHtfBars(msg.htf_bars);
+            else if (!msg.htf_timeframe) setReplayHtfBars([]);
+            setReplayHasData(bars.length > 0 && (msg.total_ticks || 0) > 0);
+            if (msg.cursor_msc) setReplayCursorMsc(msg.cursor_msc);
+            if (msg.earliest_msc !== undefined) setReplayEarliestMsc(msg.earliest_msc);
+            if (msg.latest_msc !== undefined) setReplayLatestMsc(msg.latest_msc);
+            if (msg.accuracy_pct !== undefined) setReplayAccuracyPct(msg.accuracy_pct);
+            if (msg.verified_bars_total !== undefined) setReplayVerifiedBarsTotal(msg.verified_bars_total);
+            if (typeof msg.is_playing === 'boolean') setReplayIsPlaying(msg.is_playing);
+            if (msg.playback_mode) setReplayPlaybackMode(msg.playback_mode);
+            if (msg.speed) setReplaySpeed(msg.speed);
+            if (msg.tick) setReplayBidAsk({ bid: msg.tick.bid, ask: msg.tick.ask });
+            setReplaySnapshotSeq(s => s + 1);
+            if (msg.broker) applyReplayBrokerSnapshot(msg.broker);
+          } else if (msg.type === 'replay_tick') {
+            if (msg.cursor_msc) setReplayCursorMsc(msg.cursor_msc);
+            const bid = msg.tick?.bid || 0;
+            const ask = msg.tick?.ask || 0;
+            if (bid > 0 && ask > 0) setReplayBidAsk({ bid, ask });
+            replayTickSeqRef.current += 1;
+            const seq = replayTickSeqRef.current;
+            if (Array.isArray(msg.candles) && msg.candles.length > 0) {
+              setReplayTickUpdate({ seq, candles: msg.candles, cursorMsc: msg.cursor_msc, bid, ask });
+            }
+            if (Array.isArray(msg.htf_candles) && msg.htf_candles.length > 0) {
+              setReplayHtfTickUpdate({ seq, candles: msg.htf_candles, cursorMsc: msg.cursor_msc, bid, ask });
+            }
+            if (msg.broker) applyReplayBrokerSnapshot(msg.broker);
+          } else if (msg.type === 'replay_control') {
+            if (typeof msg.is_playing === 'boolean') setReplayIsPlaying(msg.is_playing);
+            if (msg.speed) setReplaySpeed(msg.speed);
+            if (msg.playback_mode) setReplayPlaybackMode(msg.playback_mode);
+          } else if (msg.type === 'replay_end') {
+            setReplayIsPlaying(false);
+            if (msg.cursor_msc) setReplayCursorMsc(msg.cursor_msc);
+          } else if (msg.type === 'replay_broker' && msg.broker) {
+            applyReplayBrokerSnapshot(msg.broker);
+          }
+        } catch (e) { console.error('Replay WS parse error', e); }
+      };
+
+      ws.onclose = () => {
+        if (!isMounted) return;
+        reconnectTimer = setTimeout(connectReplayWs, 1500);
+      };
+    };
+
+    connectReplayWs();
+    return () => {
+      isMounted = false;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (replayWsRef.current) {
+        try { replayWsRef.current.close(); } catch {}
+        replayWsRef.current = null;
+      }
+    };
+  }, [isReplayMode, applyReplayBrokerSnapshot, getMinDrawingStartSec]);
+
+  const prevReplayTfRef = useRef(timeframe);
+  const prevReplayHtfRef = useRef(htfTimeframe);
+  const prevReplayLayoutRef = useRef(layoutMode);
+  useEffect(() => {
+    if (!isReplayMode) {
+      prevReplayTfRef.current = timeframe;
+      prevReplayHtfRef.current = htfTimeframe;
+      prevReplayLayoutRef.current = layoutMode;
+      return;
+    }
+    const tfChanged = prevReplayTfRef.current !== timeframe;
+    const htfChanged = prevReplayHtfRef.current !== htfTimeframe || prevReplayLayoutRef.current !== layoutMode;
+    prevReplayTfRef.current = timeframe;
+    prevReplayHtfRef.current = htfTimeframe;
+    prevReplayLayoutRef.current = layoutMode;
+
+    if (tfChanged || htfChanged) {
+      const anchorSec = Math.floor((replayCursorRef.current || Date.now()) / 1000);
+      sendReplayWs({
+        action: 'switch_timeframe', timeframe,
+        htf_timeframe: layoutMode === 'dual' ? htfTimeframe : null,
+        min_start_sec: getMinDrawingStartSec(symbol, anchorSec),
+      });
+    }
+  }, [isReplayMode, timeframe, htfTimeframe, layoutMode, symbol, sendReplayWs, getMinDrawingStartSec]);
+
+  const prevReplaySymRef = useRef(symbol);
+  useEffect(() => {
+    if (!isReplayMode) { prevReplaySymRef.current = symbol; return; }
+    if (prevReplaySymRef.current !== symbol) {
+      prevReplaySymRef.current = symbol;
+      setReplayCutArmed(false);
+      const anchorMsc = replayCursorRef.current > 0 ? replayCursorRef.current : undefined;
+      sendReplayWs({
+        action: 'cut', symbol, timeframe,
+        htf_timeframe: layoutMode === 'dual' ? htfTimeframe : null,
+        cursor_msc: anchorMsc,
+        min_start_sec: anchorMsc ? getMinDrawingStartSec(symbol, Math.floor(anchorMsc / 1000)) : undefined,
+      });
+    }
+  }, [isReplayMode, symbol, timeframe, htfTimeframe, layoutMode, sendReplayWs, getMinDrawingStartSec]);
+
+  const handleToggleCutMode = useCallback(async () => {
+    if (replayCutArmed) {
+      setReplayCutArmed(false);
+      const anchorMsc = replayCursorRef.current;
+      sendReplayWs({
+        action: 'cut', symbol, timeframe,
+        htf_timeframe: layoutMode === 'dual' ? htfTimeframe : null,
+        cursor_msc: anchorMsc,
+        min_start_sec: getMinDrawingStartSec(symbol, Math.floor(anchorMsc / 1000)),
+      });
+      return;
+    }
+
+    sendReplayWs({ action: 'pause' });
+    setReplayIsPlaying(false);
+    setReplayCutArmed(true);
+    try {
+      const res = await fetch(`http://127.0.0.1:8002/api/ticks/preview_bars?symbol=${symbol}&timeframe=${timeframe}&limit=10000`);
+      if (res.ok) {
+        const d = await res.json();
+        if (Array.isArray(d.bars) && d.bars.length > 0) {
+          setReplayBars(d.bars);
+          setReplaySnapshotSeq(s => s + 1);
+        }
+      }
+    } catch (e) { console.error('Failed to load preview bars for cut mode', e); }
+  }, [replayCutArmed, symbol, timeframe, layoutMode, htfTimeframe, sendReplayWs, getMinDrawingStartSec]);
+
+  const handleReplayCutSelect = useCallback((timeSec: number) => {
+    const tfSecMap: Record<string, number> = { M1: 60, M5: 300, M15: 900, M30: 1800, H1: 3600, H4: 14400, '1D': 86400 };
+    const barSec = tfSecMap[timeframe] || 900;
+    const targetMsc = (timeSec + barSec) * 1000 - 1;
+    setReplayCutArmed(false);
+    setReplayCursorMsc(targetMsc);
+    sendReplayWs({
+      action: 'cut', symbol, timeframe,
+      htf_timeframe: layoutMode === 'dual' ? htfTimeframe : null,
+      cursor_msc: targetMsc, pause_on_cut: true,
+      min_start_sec: getMinDrawingStartSec(symbol, timeSec),
+    });
+  }, [symbol, timeframe, layoutMode, htfTimeframe, sendReplayWs, getMinDrawingStartSec]);
+
+  const handleReplaySeekMsc = useCallback((targetMsc: number) => {
+    setReplayCutArmed(false);
+    setReplayCursorMsc(targetMsc);
+    sendReplayWs({
+      action: 'cut', symbol, timeframe,
+      htf_timeframe: layoutMode === 'dual' ? htfTimeframe : null,
+      cursor_msc: targetMsc,
+      min_start_sec: getMinDrawingStartSec(symbol, Math.floor(targetMsc / 1000)),
+    });
+  }, [symbol, timeframe, layoutMode, htfTimeframe, sendReplayWs, getMinDrawingStartSec]);
+
+  const handleEnterReplay = useCallback((targetSym?: string) => {
+    if (targetSym && targetSym !== symbol) setSymbol(targetSym);
+    setIsReplayMode(true);
+    setShowTerminal(true);
+    setTerminalTab('positions');
+  }, [symbol]);
+
   const [priceAlerts, setPriceAlerts] = useState<PriceAlert[]>(() => {
     try {
       const saved = localStorage.getItem('weltrade_price_alerts');
@@ -437,8 +825,6 @@ export default function App() {
   const [newAlertPrice, setNewAlertPrice] = useState('');
   const [newAlertCondition, setNewAlertCondition] = useState<'above' | 'below'>('above');
   const [newAlertLabel, setNewAlertLabel] = useState('');
-  const [alertToasts, setAlertToasts] = useState<AlertToast[]>([]);
-  const [triggeredAlerts, setTriggeredAlerts] = useState<TriggeredAlert[]>([]);
   const prevPositionsRef = useRef<Record<number, MT5Position>>({});
   const hasInitializedPositionsRef = useRef(false);
 
@@ -479,21 +865,25 @@ export default function App() {
     try { localStorage.setItem('weltrade_price_alerts', JSON.stringify(nextAlerts)); } catch (e) {}
   };
 
-    // 100-Question Rule-Based Sniper Scanner & Suggester
+    // 100-Question Rule-Based Sniper Scanner & Suggester (Live OR Replay Cursor)
   const fetchScannerSignals = useCallback(async (force = false) => {
     try {
       setScannerLoading(true);
-      const res = await fetch(`http://127.0.0.1:8000/scanner/signals?force_refresh=${force}`);
+      const isReplay = isReplayModeRef.current && replayCursorRef.current > 0;
+      const url = isReplay
+        ? `http://127.0.0.1:8002/scanner/signals?force_refresh=${force}&cursor_msc=${replayCursorRef.current}`
+        : `http://127.0.0.1:8002/scanner/signals?force_refresh=${force}`;
+      const res = await fetch(url);
       if (res.ok) {
         const data = await res.json();
         const sigs = data.signals || [];
         setScannerSignals(sigs);
 
-        const confirmed = sigs.filter((s: any) => s.status === 'CONFIRMED SIGNAL').length;
-        if (confirmed > prevConfirmedCount && soundAlertsEnabled) {
+        const actionableCount = sigs.filter((s: any) => s.actionable).length;
+        if (actionableCount > prevConfirmedCount && soundAlertsEnabled && !isReplay) {
           playSuggesterAlertAudio();
         }
-        setPrevConfirmedCount(confirmed);
+        setPrevConfirmedCount(actionableCount);
       }
     } catch (e) {
       console.warn('Failed to fetch scanner signals:', e);
@@ -502,9 +892,11 @@ export default function App() {
     }
   }, [soundAlertsEnabled, prevConfirmedCount]);
 
+  const [year1Running, setYear1Running] = useState(false);
+
   const fetchBacktestProof = useCallback(async () => {
     try {
-      const res = await fetch('http://127.0.0.1:8000/scanner/backtest_proof');
+      const res = await fetch('http://127.0.0.1:8002/scanner/backtest_proof');
       if (res.ok) {
         const data = await res.json();
         setBacktestProofData(data);
@@ -515,9 +907,41 @@ export default function App() {
     }
   }, []);
 
+  const runFreshYear1Backtest = useCallback(async () => {
+    setYear1Running(true);
+    try {
+      const res = await fetch('http://127.0.0.1:8002/api/scanner/year1_backtest?days=365', { method: 'POST' });
+      if (res.ok) {
+        const data = await res.json();
+        setBacktestProofData(data);
+      }
+    } catch (e) {
+      console.warn('Failed to run Year-1 backtest:', e);
+    } finally {
+      setYear1Running(false);
+    }
+  }, []);
+
   const handleLoadTradePlan = (sig: any) => {
-    setSymbol(sig.symbol);
-    setTimeframe('M15');
+    if (isReplayMode && replayCursorMsc > 0) {
+      if (sig.symbol !== symbol) {
+        setSymbol(sig.symbol);
+        setTimeframe('M15');
+        sendReplayWs({
+          action: 'cut',
+          symbol: sig.symbol,
+          timeframe: 'M15',
+          htf_timeframe: layoutMode === 'dual' ? htfTimeframe : null,
+          cursor_msc: replayCursorMsc,
+          limit: 600,
+        });
+      } else if (timeframe !== 'M15') {
+        setTimeframe('M15');
+      }
+    } else {
+      setSymbol(sig.symbol);
+      setTimeframe('M15');
+    }
     const isBuy = sig.direction === 'BUY';
     setSuggestedTrade({
       id: `plan-${sig.symbol}-${Date.now()}`,
@@ -541,19 +965,20 @@ export default function App() {
 
   useEffect(() => {
     if (showTerminal && terminalTab === 'suggester') {
+      fetchScannerSignals(false);
       const interval = setInterval(() => {
         fetchScannerSignals(false);
-      }, 3000);
+      }, isReplayMode ? 1500 : 3000);
       return () => clearInterval(interval);
     }
-  }, [showTerminal, terminalTab, fetchScannerSignals]);
+  }, [showTerminal, terminalTab, isReplayMode, fetchScannerSignals]);
 
   // Auto-Position Guardian (Breakeven & M5 Swing Trailing Ratchet)
   const [guardianEnabled, setGuardianEnabled] = useState(true);
   const [guardianLoading, setGuardianLoading] = useState(false);
 
   useEffect(() => {
-    fetch('http://127.0.0.1:8000/guardian/status')
+    fetch('http://127.0.0.1:8002/guardian/status')
       .then(res => res.json())
       .then(data => {
         if (typeof data.enabled === 'boolean') {
@@ -567,10 +992,14 @@ export default function App() {
     if (guardianLoading) return;
     setGuardianLoading(true);
     try {
-      const res = await fetch('http://127.0.0.1:8000/guardian/toggle', { method: 'POST' });
+      const endpoint = isReplayMode
+        ? 'http://127.0.0.1:8002/api/replay/broker/guardian/toggle'
+        : 'http://127.0.0.1:8002/guardian/toggle';
+      const res = await fetch(endpoint, { method: 'POST' });
       if (res.ok) {
         const data = await res.json();
-        setGuardianEnabled(!!data.enabled);
+        if (isReplayMode) setReplayGuardianEnabled(!!data.enabled);
+        else setGuardianEnabled(!!data.enabled);
       }
     } catch (e) {
       console.error('Failed to toggle Position Guardian:', e);
@@ -597,7 +1026,7 @@ export default function App() {
   const verifyCandlesManually = useCallback(async () => {
     try {
       setIsVerifying(true);
-      const res = await fetch(`http://127.0.0.1:8000/candles/verify?symbol=${symbol}&timeframe=${timeframe}&count=30`);
+      const res = await fetch(`http://127.0.0.1:8002/candles/verify?symbol=${symbol}&timeframe=${timeframe}&count=30`);
       const data = await res.json();
       if (data.status === 'ok') {
         setCandleAccuracy(prev => ({
@@ -688,12 +1117,12 @@ export default function App() {
       const shouldFetchHistory = forceHistory || (now - lastHistoryFetchRef.current > 8000) || terminalTab === 'history';
 
       const fetches: Promise<Response>[] = [
-        fetch('http://127.0.0.1:8000/account'),
-        fetch('http://127.0.0.1:8000/positions'),
-        fetch('http://127.0.0.1:8000/orders')
+        fetch('http://127.0.0.1:8002/account'),
+        fetch('http://127.0.0.1:8002/positions'),
+        fetch('http://127.0.0.1:8002/orders')
       ];
       if (shouldFetchHistory) {
-        fetches.push(fetch('http://127.0.0.1:8000/history'));
+        fetches.push(fetch('http://127.0.0.1:8002/history'));
       }
 
       const responses = await Promise.all(fetches);
@@ -755,7 +1184,7 @@ export default function App() {
                 let histSource = fetchedHistory;
                 if (!histSource) {
                   try {
-                    const hRes = await fetch('http://127.0.0.1:8000/history');
+                    const hRes = await fetch('http://127.0.0.1:8002/history');
                     if (hRes.ok) {
                       histSource = await hRes.json();
                       setHistory(histSource || []);
@@ -820,123 +1249,86 @@ export default function App() {
 
   const handleCancelOrder = useCallback(async (ticket: number) => {
     try {
-      await fetch(`http://127.0.0.1:8000/order/cancel/${ticket}`, { method: 'POST' });
+      if (isReplayMode) {
+        const res = await fetch(`http://127.0.0.1:8002/api/replay/broker/order/cancel/${ticket}`, { method: 'POST' });
+        if (res.ok) applyReplayBrokerSnapshot((await res.json()).broker);
+        return;
+      }
+      await fetch(`http://127.0.0.1:8002/order/cancel/${ticket}`, { method: 'POST' });
       setPendingOrders(prev => prev.filter(o => o.ticket !== ticket));
-    } catch (e) {
-      console.error('Failed to cancel order:', e);
-    }
-  }, []);
+    } catch (e) { console.error('Failed to cancel order:', e); }
+  }, [isReplayMode, applyReplayBrokerSnapshot]);
 
   const handleLockProfit = useCallback(async (pos: MT5Position, lockType: 'margin' | 'breakeven') => {
     try {
       setActionLoading(prev => ({ ...prev, [pos.ticket]: lockType }));
-      const res = await fetch('http://127.0.0.1:8000/position/lock_profit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          ticket: pos.ticket,
-          lock_type: lockType
-        })
+      const endpoint = isReplayMode ? 'http://127.0.0.1:8002/api/replay/broker/position/lock_profit' : 'http://127.0.0.1:8002/position/lock_profit';
+      const res = await fetch(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ticket: pos.ticket, lock_type: lockType })
       });
       const data = await res.json();
-      if (res.ok) {
-        fetchMt5(true);
-      } else {
-        alert(data.detail || `Failed to lock ${lockType}`);
-      }
-    } catch (e: any) {
-      alert(`Lock profit error: ${e.message}`);
-    } finally {
-      setActionLoading(prev => {
-        const next = { ...prev };
-        delete next[pos.ticket];
-        return next;
-      });
-    }
-  }, [fetchMt5]);
+      if (res.ok) { if (isReplayMode) applyReplayBrokerSnapshot(data.broker); else fetchMt5(true); }
+      else alert(data.detail || `Failed to lock ${lockType}`);
+    } catch (e: any) { alert(`Lock profit error: ${e.message}`); }
+    finally { setActionLoading(prev => { const next = { ...prev }; delete next[pos.ticket]; return next; }); }
+  }, [fetchMt5, isReplayMode, applyReplayBrokerSnapshot]);
 
   const handleBankAndReopen = useCallback(async (pos: MT5Position) => {
     try {
       setActionLoading(prev => ({ ...prev, [pos.ticket]: 'banking' }));
-      const res = await fetch('http://127.0.0.1:8000/position/bank_and_reopen', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      const endpoint = isReplayMode ? 'http://127.0.0.1:8002/api/replay/broker/position/bank_and_reopen' : 'http://127.0.0.1:8002/position/bank_and_reopen';
+      const res = await fetch(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ticket: pos.ticket })
       });
       const data = await res.json();
-      if (res.ok) {
-        fetchMt5(true);
-      } else {
-        alert(data.detail || 'Bank & Reopen failed.');
-      }
-    } catch (e: any) {
-      alert(`Bank & Reopen error: ${e.message}`);
-    } finally {
-      setActionLoading(prev => {
-        const next = { ...prev };
-        delete next[pos.ticket];
-        return next;
-      });
-    }
-  }, [fetchMt5]);
+      if (res.ok) { if (isReplayMode) applyReplayBrokerSnapshot(data.broker); else fetchMt5(true); }
+      else alert(data.detail || 'Bank & Reopen failed.');
+    } catch (e: any) { alert(`Bank & Reopen error: ${e.message}`); }
+    finally { setActionLoading(prev => { const next = { ...prev }; delete next[pos.ticket]; return next; }); }
+  }, [fetchMt5, isReplayMode, applyReplayBrokerSnapshot]);
 
   const handlePartialClose = useCallback(async (pos: MT5Position, pct = 50) => {
     try {
       setActionLoading(prev => ({ ...prev, [pos.ticket]: 'closing_pct' }));
-      const res = await fetch('http://127.0.0.1:8000/position/partial_close', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+      const endpoint = isReplayMode ? 'http://127.0.0.1:8002/api/replay/broker/position/partial_close' : 'http://127.0.0.1:8002/position/partial_close';
+      const res = await fetch(endpoint, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ticket: pos.ticket, pct })
       });
       const data = await res.json();
-      if (res.ok) {
-        fetchMt5(true);
-      } else {
-        alert(data.detail || 'Partial close failed.');
-      }
-    } catch (e: any) {
-      alert(`Partial close error: ${e.message}`);
-    } finally {
-      setActionLoading(prev => {
-        const next = { ...prev };
-        delete next[pos.ticket];
-        return next;
-      });
-    }
-  }, [fetchMt5]);
+      if (res.ok) { if (isReplayMode) applyReplayBrokerSnapshot(data.broker); else fetchMt5(true); }
+      else alert(data.detail || 'Partial close failed.');
+    } catch (e: any) { alert(`Partial close error: ${e.message}`); }
+    finally { setActionLoading(prev => { const next = { ...prev }; delete next[pos.ticket]; return next; }); }
+  }, [fetchMt5, isReplayMode, applyReplayBrokerSnapshot]);
 
   const handlePanicCloseAll = useCallback(async () => {
-    if (!window.confirm('🚨 EMERGENCY FLATTEN: Are you sure you want to CLOSE ALL open positions immediately?')) {
-      return;
-    }
+    if (!window.confirm(isReplayMode ? 'Close all open Replay simulator positions & pending orders?' : '🚨 EMERGENCY FLATTEN: Are you sure you want to CLOSE ALL open positions immediately?')) return;
     try {
-      const res = await fetch('http://127.0.0.1:8000/positions/close_all', { method: 'POST' });
+      const endpoint = isReplayMode ? 'http://127.0.0.1:8002/api/replay/broker/positions/close_all' : 'http://127.0.0.1:8002/positions/close_all';
+      const res = await fetch(endpoint, { method: 'POST' });
       const data = await res.json();
-      fetchMt5(true);
-      alert(`Panic Flatten Complete: Closed ${data.closed_count} position(s).`);
-    } catch (e: any) {
-      alert(`Close all error: ${e.message}`);
-    }
-  }, [fetchMt5]);
+      if (isReplayMode) applyReplayBrokerSnapshot(data.broker); else fetchMt5(true);
+      alert(`Flatten Complete: Closed ${data.closed_count} position(s).`);
+    } catch (e: any) { alert(`Close all error: ${e.message}`); }
+  }, [fetchMt5, isReplayMode, applyReplayBrokerSnapshot]);
 
   const handleClosePosition = useCallback(async (ticket: number) => {
     try {
-      const res = await fetch(`http://127.0.0.1:8000/close/${ticket}`, { method: 'POST' });
+      const endpoint = isReplayMode ? `http://127.0.0.1:8002/api/replay/broker/position/close/${ticket}` : `http://127.0.0.1:8002/close/${ticket}`;
+      const res = await fetch(endpoint, { method: 'POST' });
       const data = await res.json();
-      if (res.ok) {
-        fetchMt5(true);
-      } else {
-        alert(data.detail || 'Failed to close position.');
-      }
-    } catch (e: any) {
-      alert(`Close position error: ${e.message}`);
-    }
-  }, [fetchMt5]);
+      if (res.ok) { if (isReplayMode) applyReplayBrokerSnapshot(data.broker); else fetchMt5(true); }
+      else alert(data.detail || 'Failed to close position.');
+    } catch (e: any) { alert(`Close position error: ${e.message}`); }
+  }, [fetchMt5, isReplayMode, applyReplayBrokerSnapshot]);
 
   const handleSwitchAccount = useCallback(async (loginNum: number, srv: string, pwd = "") => {
     try {
       setSwitchingAccount(true);
-      const res = await fetch('http://127.0.0.1:8000/account/switch', {
+      const res = await fetch('http://127.0.0.1:8002/account/switch', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -963,39 +1355,70 @@ export default function App() {
   }, [fetchMt5]);
 
   useEffect(() => {
+    if (isReplayMode) {
+      fetchReplayBrokerState();
+      return;
+    }
     fetchMt5(true);
     const interval = setInterval(() => fetchMt5(false), 2000);
     return () => clearInterval(interval);
-  }, [fetchMt5]);
+  }, [fetchMt5, isReplayMode, fetchReplayBrokerState]);
 
   const handleOrderSuccess = useCallback((_ticket: number, comment?: string) => {
-    fetchMt5();
+    if (isReplayMode) {
+      fetchReplayBrokerState();
+      sendReplayWs({ action: 'refresh_broker' });
+    } else {
+      fetchMt5();
+    }
     setShowTerminal(true);
     if (comment && (comment.toLowerCase().includes('stop') || comment.toLowerCase().includes('limit') || comment.toLowerCase().includes('armed'))) {
       setTerminalTab('orders');
     } else {
       setTerminalTab('positions');
     }
-  }, [fetchMt5]);
+  }, [fetchMt5, isReplayMode, fetchReplayBrokerState, sendReplayWs]);
 
-  // Keyboard shortcut Ctrl+K for symbol search
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase();
+      const isTyping = tag === 'input' || tag === 'textarea' || tag === 'select';
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearchOpen(prev => !prev);
       }
       if (e.key === 'Escape') {
         setSearchOpen(false);
+        if (replayCutArmed) handleToggleCutMode();
+      }
+      if (!isTyping && isReplayModeRef.current && !replayCutArmed) {
+        if (e.code === 'Space') {
+          e.preventDefault();
+          if (replayIsPlaying) sendReplayWs({ action: 'pause' });
+          else sendReplayWs({ action: 'play', speed: replaySpeed, playback_mode: replayPlaybackMode });
+        } else if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          if (e.shiftKey) sendReplayWs({ action: 'step_ticks', count: 1 });
+          else sendReplayWs({ action: 'step_bars', delta: 1, step_tf: timeframeRef.current });
+        } else if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          sendReplayWs({ action: 'step_bars', delta: -1, step_tf: timeframeRef.current });
+        }
       }
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, []);
+  }, [replayCutArmed, handleToggleCutMode, replayIsPlaying, replaySpeed, replayPlaybackMode, sendReplayWs]);
 
   const handleDrawingsUpdate = useCallback((_drawings: any[], _symbol: string) => {
-    // Planning tools only - no automatic trade side-effects
+    setDrawingsSyncVersion(v => v + 1);
   }, []);
+
+  const activePositions = isReplayMode ? replayPositions : positions;
+  const activePendingOrders = isReplayMode ? replayOrders : pendingOrders;
+  const activeHistory = isReplayMode ? replayHistory : history;
+  const activeAccount = isReplayMode ? replayAccount : account;
+  const activeGuardianEnabled = isReplayMode ? replayGuardianEnabled : guardianEnabled;
 
   const handleToolDeactivate = useCallback(() => {
     setActiveTool(null);
@@ -1020,7 +1443,7 @@ export default function App() {
       flexDirection: 'column',
       backgroundColor: 'var(--tv-bg-primary)',
       color: 'var(--tv-text-primary)',
-      fontFamily: '-apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, sans-serif'
+      fontFamily: 'var(--tv-font-sans)'
     }}>
       
       {/* ─────────────────────────────────────────────────────────────
@@ -1030,25 +1453,28 @@ export default function App() {
         height: '46px',
         display: 'flex',
         alignItems: 'center',
-        padding: '0 12px',
-        gap: '4px',
+        padding: '0 8px',
+        gap: '3px',
         borderBottom: '1px solid var(--tv-border)',
         backgroundColor: 'var(--tv-bg-primary)',
+        overflowX: 'auto',
+        scrollbarWidth: 'none',
         zIndex: 20
       }}>
         {/* User Profile Avatar */}
         <div style={{
-          width: '28px',
-          height: '28px',
+          width: '26px',
+          height: '26px',
           borderRadius: '50%',
-          backgroundColor: '#ab47bc',
+          backgroundColor: 'var(--tv-accent)',
           color: '#fff',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'center',
-          fontWeight: 'bold',
-          fontSize: '12px',
-          marginRight: '6px',
+          fontWeight: 700,
+          fontSize: '11px',
+          marginRight: '2px',
+          flexShrink: 0,
           cursor: 'pointer'
         }}>
           W
@@ -1060,47 +1486,31 @@ export default function App() {
           style={{
             display: 'flex',
             alignItems: 'center',
-            gap: '8px',
+            gap: '5px',
             backgroundColor: 'transparent',
             border: 'none',
             color: 'var(--tv-text-primary)',
-            padding: '6px 10px',
+            padding: '5px 7px',
             borderRadius: '4px',
             cursor: 'pointer',
             fontWeight: 700,
-            fontSize: '14px',
+            fontSize: '13px',
+            whiteSpace: 'nowrap',
             transition: 'background-color 0.15s'
           }}
           onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--tv-bg-hover)')}
           onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
           title="Search symbol (Ctrl+K)"
         >
-          <Search size={16} color="var(--tv-text-secondary)" />
-          <span>{symbol.replace('_', ' ')}</span>
-          <ChevronDown size={14} color="var(--tv-text-secondary)" />
+          <Search size={14} color="var(--tv-text-secondary)" />
+          <span>{symbol.replace(/_/g, ' ')}</span>
+          <ChevronDown size={12} color="var(--tv-text-secondary)" />
         </button>
 
-        {/* Compare (+) button */}
-        <button
-          style={{
-            background: 'transparent',
-            border: 'none',
-            color: 'var(--tv-text-secondary)',
-            padding: '6px',
-            borderRadius: '4px',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center'
-          }}
-          title="Compare or Add Symbol"
-        >
-          <Plus size={18} />
-        </button>
-
-        <div style={{ width: '1px', height: '20px', background: 'var(--tv-border)', margin: '0 6px' }} />
+        <div style={{ width: '1px', height: '18px', background: 'var(--tv-border)', margin: '0 2px', flexShrink: 0 }} />
 
         {/* Timeframe Selector Pills */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '1px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '1px', flexShrink: 0 }}>
           {TIMEFRAMES.map(tf => {
             const isActive = timeframe === tf.value;
             return (
@@ -1111,11 +1521,11 @@ export default function App() {
                   background: isActive ? 'var(--tv-accent-bg)' : 'transparent',
                   color: isActive ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
                   border: 'none',
-                  padding: '5px 8px',
+                  padding: '4px 5px',
                   borderRadius: '4px',
                   cursor: 'pointer',
                   fontWeight: isActive ? 700 : 500,
-                  fontSize: '13px',
+                  fontSize: '12px',
                   transition: 'background-color 0.15s'
                 }}
                 onMouseEnter={(e) => {
@@ -1131,49 +1541,31 @@ export default function App() {
           })}
         </div>
 
-        <div style={{ width: '1px', height: '20px', background: 'var(--tv-border)', margin: '0 6px' }} />
-
-        {/* Chart Style (Candles) */}
-        <button
-          style={{
-            background: 'transparent',
-            border: 'none',
-            color: 'var(--tv-text-secondary)',
-            padding: '6px 8px',
-            borderRadius: '4px',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '4px',
-            fontSize: '13px'
-          }}
-          title="Bar style"
-        >
-          <BarChart2 size={16} />
-        </button>
+        <div style={{ width: '1px', height: '18px', background: 'var(--tv-border)', margin: '0 2px', flexShrink: 0 }} />
 
         {/* Indicators Dropdown Button */}
-        <div style={{ position: 'relative' }}>
+        <div style={{ position: 'relative', flexShrink: 0 }}>
           <button
             onClick={() => setIndicatorsMenuOpen(prev => !prev)}
             style={{
               background: indicatorsMenuOpen ? 'var(--tv-bg-hover)' : 'transparent',
               border: 'none',
               color: 'var(--tv-text-primary)',
-              padding: '6px 10px',
+              padding: '5px 7px',
               borderRadius: '4px',
               cursor: 'pointer',
               display: 'flex',
               alignItems: 'center',
-              gap: '6px',
-              fontSize: '13px',
-              fontWeight: 500
+              gap: '4px',
+              fontSize: '12px',
+              fontWeight: 500,
+              whiteSpace: 'nowrap'
             }}
             title="Indicators & Market Structure"
           >
             <span style={{ color: 'var(--tv-accent)', fontWeight: 'bold' }}>fx</span>
             <span>Indicators</span>
-            <ChevronDown size={12} color="var(--tv-text-secondary)" />
+            <ChevronDown size={11} color="var(--tv-text-secondary)" />
           </button>
 
           {/* Indicators Popover Menu */}
@@ -1247,23 +1639,70 @@ export default function App() {
             localStorage.setItem('weltrade_layout_mode', nextMode);
           }}
           style={{
-            background: layoutMode === 'dual' ? 'rgba(41, 98, 255, 0.18)' : 'transparent',
+            background: layoutMode === 'dual' ? 'var(--tv-accent-bg)' : 'transparent',
             border: layoutMode === 'dual' ? '1px solid var(--tv-accent)' : '1px solid transparent',
             color: layoutMode === 'dual' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
-            padding: '5px 8px',
-            borderRadius: '4px',
-            cursor: 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '5px',
-            fontSize: '12px',
-            fontWeight: 600,
-            transition: 'all 0.15s ease'
+            padding: '5px 7px', borderRadius: '4px', cursor: 'pointer',
+            display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', fontWeight: 600,
+            whiteSpace: 'nowrap', transition: 'all 0.15s ease', flexShrink: 0
           }}
           title={layoutMode === 'dual' ? "Multi-Chart: Dual Active (Click to switch to 1-Chart)" : "Multi-Chart: Click to Split Screen (HTF + LTF)"}
         >
-          <Columns size={14} />
+          <Columns size={13} />
           <span>{layoutMode === 'dual' ? 'Dual' : 'Split'}</span>
+        </button>
+
+        {/* Tick Replay Mode Toggle Button */}
+        <button
+          onClick={() => { if (isReplayMode) setIsReplayMode(false); else handleEnterReplay(); }}
+          style={{
+            background: isReplayMode ? 'var(--tv-warn-bg)' : 'transparent',
+            border: isReplayMode ? '1px solid var(--tv-warn)' : '1px solid var(--tv-border)',
+            color: isReplayMode ? 'var(--tv-warn)' : 'var(--tv-text-primary)',
+            padding: '5px 7px', borderRadius: '4px', cursor: 'pointer',
+            display: 'flex', alignItems: 'center', gap: '4px', fontSize: '12px', fontWeight: 700,
+            whiteSpace: 'nowrap', transition: 'all 0.15s ease', flexShrink: 0
+          }}
+          title="Toggle Tick-Accurate Multi-Timeframe Bar Replay Engine"
+        >
+          <Scissors size={13} color={isReplayMode ? 'var(--tv-warn)' : 'var(--tv-text-secondary)'} />
+          <span>{isReplayMode ? 'Replay ON' : 'Replay'}</span>
+        </button>
+
+        {/* Verified Tick Data & Downloader Button */}
+        <button
+          onClick={() => setTickDataModalOpen(true)}
+          style={{
+            background: tickDataModalOpen ? 'var(--tv-accent-bg)' : 'transparent',
+            border: '1px solid var(--tv-border)', color: 'var(--tv-accent)', padding: '5px 7px', borderRadius: '4px',
+            cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '4px',
+            fontSize: '12px', fontWeight: 600, whiteSpace: 'nowrap', flexShrink: 0
+          }}
+          title="Manage & Verify MT5 Tick Datasets (FX Vol, SFX Vol, BreakX, TrendX, FlipX)"
+        >
+          <Database size={13} />
+          <span>Ticks ({tickCatalog.filter(s => s.has_data).length})</span>
+        </button>
+
+        {/* Chart Theme & Appearance Studio */}
+        <button
+          onClick={() => setThemeModalOpen(true)}
+          style={{
+            background: themeModalOpen ? 'var(--tv-accent-bg)' : 'transparent',
+            border: themeModalOpen ? '1px solid var(--tv-accent)' : '1px solid var(--tv-border)',
+            color: themeModalOpen ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
+            padding: '5px 7px', borderRadius: '4px', cursor: 'pointer',
+            display: 'flex', alignItems: 'center', gap: '5px',
+            fontSize: '12px', fontWeight: 600, whiteSpace: 'nowrap', transition: 'all 0.15s ease', flexShrink: 0
+          }}
+          title={`Chart Theme: ${chartTheme.name} (Click to customize background, grid & candle colors)`}
+        >
+          <Palette size={13} color={themeModalOpen ? 'var(--tv-accent)' : 'var(--tv-text-secondary)'} />
+          <span>Theme</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '2px' }}>
+            <span style={{ width: 6, height: 6, borderRadius: '2px', backgroundColor: chartTheme.candles.upColor, display: 'inline-block' }} />
+            <span style={{ width: 6, height: 6, borderRadius: '2px', backgroundColor: chartTheme.candles.downColor, display: 'inline-block' }} />
+          </span>
         </button>
 
         {/* 100Q Suggester Quick Access Button */}
@@ -1274,34 +1713,35 @@ export default function App() {
             fetchScannerSignals(true);
           }}
           style={{
-            background: terminalTab === 'suggester' && showTerminal ? 'rgba(8, 153, 129, 0.22)' : 'rgba(255, 255, 255, 0.04)',
-            border: terminalTab === 'suggester' && showTerminal ? '1px solid #089981' : '1px solid #2a2e39',
-            color: '#089981',
-            padding: '5px 9px',
+            background: terminalTab === 'suggester' && showTerminal ? 'var(--tv-up-bg)' : 'transparent',
+            border: terminalTab === 'suggester' && showTerminal ? '1px solid var(--tv-up)' : '1px solid var(--tv-border)',
+            color: 'var(--tv-up)',
+            padding: '5px 7px',
             borderRadius: '4px',
             cursor: 'pointer',
             display: 'flex',
             alignItems: 'center',
-            gap: '6px',
+            gap: '4px',
             fontSize: '12px',
             fontWeight: 700,
-            transition: 'all 0.15s ease'
+            transition: 'all 0.15s ease',
+            whiteSpace: 'nowrap',
+            flexShrink: 0
           }}
           title="Open 100-Question Rule-Based Trade Suggester (11 Synthetics)"
         >
-          <Target size={14} color="#089981" />
-          <span>🎯 Suggester (11)</span>
-          {scannerSignals.filter(s => s.status === 'CONFIRMED SIGNAL').length > 0 && (
+          <Target size={13} color="var(--tv-up)" />
+          <span>Suggester</span>
+          {scannerSignals.filter(s => s.actionable).length > 0 && (
             <span style={{
-              backgroundColor: '#089981',
+              backgroundColor: 'var(--tv-up)',
               color: '#fff',
               borderRadius: '10px',
               padding: '1px 5px',
               fontSize: '10px',
-              fontWeight: 800,
-              boxShadow: '0 0 6px #089981'
+              fontWeight: 800
             }}>
-              {scannerSignals.filter(s => s.status === 'CONFIRMED SIGNAL').length} LIVE
+              {scannerSignals.filter(s => s.actionable).length}
             </span>
           )}
         </button>
@@ -1313,15 +1753,17 @@ export default function App() {
             background: activeRightTab === 'alerts' ? 'var(--tv-accent-bg)' : 'transparent',
             border: 'none',
             color: activeRightTab === 'alerts' ? 'var(--tv-accent)' : 'var(--tv-text-primary)',
-            padding: '6px 8px',
+            padding: '5px 6px',
             borderRadius: '4px',
             cursor: 'pointer',
             display: 'flex',
             alignItems: 'center',
-            gap: '5px',
-            fontSize: '13px',
+            gap: '4px',
+            fontSize: '12px',
             fontWeight: 500,
-            transition: 'background-color 0.15s'
+            transition: 'background-color 0.15s',
+            whiteSpace: 'nowrap',
+            flexShrink: 0
           }}
           onMouseEnter={(e) => {
             if (activeRightTab !== 'alerts') e.currentTarget.style.backgroundColor = 'var(--tv-bg-hover)';
@@ -1329,94 +1771,53 @@ export default function App() {
           onMouseLeave={(e) => {
             if (activeRightTab !== 'alerts') e.currentTarget.style.backgroundColor = 'transparent';
           }}
-          title="Create Alert"
+          title="Price & Voice Alerts"
         >
           <Clock size={15} color="var(--tv-text-secondary)" />
-          <span>Alert</span>
         </button>
 
-        {/* Undo / Redo */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '2px', marginLeft: '4px' }}>
-          <button style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-muted)', padding: '5px', cursor: 'pointer' }} title="Undo">
-            <RotateCcw size={15} />
-          </button>
-          <button style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-muted)', padding: '5px', cursor: 'pointer' }} title="Redo">
-            <RotateCw size={15} />
-          </button>
-        </div>
-
         {/* Right side controls */}
-        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '8px' }}>
-          {/* Layout Name with Cloud Saved Indicator */}
+        <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: '4px', flexShrink: 0 }}>
+          {/* Cloud Saved Indicator */}
           <div style={{
             display: 'flex',
             alignItems: 'center',
-            gap: '6px',
-            padding: '4px 8px',
+            padding: '4px',
             borderRadius: '4px',
-            cursor: 'pointer',
-            transition: 'background-color 0.15s'
+            color: 'var(--tv-up)'
           }}
-          onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--tv-bg-hover)')}
-          onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
-          title="Layout saved automatically"
+          title="Weltrade Synthetics layout & theme saved automatically"
           >
-            <span style={{ fontSize: '13px', color: 'var(--tv-text-primary)', fontWeight: 600 }}>
-              Weltrade Synthetics
-            </span>
-            <Cloud size={14} color="#089981" />
-            <span style={{ fontSize: '10px', color: '#089981', fontWeight: 600 }}>Saved</span>
-            <ChevronDown size={12} color="var(--tv-text-muted)" />
+            <Cloud size={14} />
           </div>
 
-          {/* Auto-Position Guardian Switch (Auto-BE at +1.8R & M5 Swing Trail at +2.0R) */}
+          {/* Auto-Position Guardian Switch */}
           <div
             onClick={toggleGuardian}
             style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              backgroundColor: '#181b27',
-              border: `1px solid ${guardianEnabled ? '#089981' : 'var(--tv-border)'}`,
-              borderRadius: '16px',
-              padding: '3px 8px 3px 5px',
-              cursor: guardianLoading ? 'wait' : 'pointer',
-              userSelect: 'none',
-              boxShadow: guardianEnabled ? '0 0 10px rgba(8, 153, 129, 0.25)' : 'none',
+              display: 'flex', alignItems: 'center', gap: '5px', backgroundColor: 'var(--tv-bg-secondary)',
+              border: `1px solid ${activeGuardianEnabled ? 'var(--tv-up)' : 'var(--tv-border)'}`,
+              borderRadius: '16px', padding: '3px 7px 3px 4px',
+              cursor: guardianLoading ? 'wait' : 'pointer', userSelect: 'none',
               transition: 'all 0.2s ease-in-out'
             }}
-            title={guardianEnabled ? "Position Guardian ON: Auto-locks Breakeven at +1.8R & trails M5 swings at +2.0R" : "Position Guardian OFF (Click to enable Auto-BE protection)"}
+            title={activeGuardianEnabled ? "Position Guardian ON: Auto-locks Breakeven at +1.8R & trails M5 swings at +2.0R" : "Position Guardian OFF (Click to enable Auto-BE protection)"}
           >
             <div style={{
-              width: '28px',
-              height: '16px',
-              borderRadius: '9px',
-              backgroundColor: guardianEnabled ? '#089981' : '#363c4e',
-              position: 'relative',
-              transition: 'background-color 0.2s ease-in-out'
+              width: '24px', height: '14px', borderRadius: '9px',
+              backgroundColor: activeGuardianEnabled ? 'var(--tv-up)' : 'var(--tv-border)',
+              position: 'relative', transition: 'background-color 0.2s ease-in-out'
             }}>
               <div style={{
-                width: '12px',
-                height: '12px',
-                borderRadius: '50%',
-                backgroundColor: '#fff',
-                position: 'absolute',
-                top: '2px',
-                left: guardianEnabled ? '14px' : '2px',
-                transition: 'left 0.2s cubic-bezier(0.4, 0, 0.2, 1)',
-                boxShadow: '0 1px 3px rgba(0,0,0,0.4)'
+                width: '10px', height: '10px', borderRadius: '50%', backgroundColor: '#fff',
+                position: 'absolute', top: '2px', left: activeGuardianEnabled ? '12px' : '2px',
+                transition: 'left 0.2s cubic-bezier(0.4, 0, 0.2, 1)', boxShadow: '0 1px 3px rgba(0,0,0,0.4)'
               }} />
             </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <Shield size={12} color={guardianEnabled ? '#089981' : '#787b86'} />
-              <span style={{
-                fontSize: '11px',
-                fontWeight: 700,
-                color: guardianEnabled ? '#089981' : '#787b86',
-                letterSpacing: '0.3px'
-              }}>
-                {guardianEnabled ? 'GUARDIAN BE' : 'GUARDIAN OFF'}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '3px' }}>
+              <Shield size={11} color={activeGuardianEnabled ? 'var(--tv-up)' : 'var(--tv-text-secondary)'} />
+              <span style={{ fontSize: '10px', fontWeight: 700, color: activeGuardianEnabled ? 'var(--tv-up)' : 'var(--tv-text-secondary)', letterSpacing: '0.2px', whiteSpace: 'nowrap' }}>
+                {activeGuardianEnabled ? 'BE ON' : 'BE OFF'}
               </span>
             </div>
           </div>
@@ -1426,29 +1827,34 @@ export default function App() {
             onClick={() => setWeltradeModalOpen(true)}
             style={{
               backgroundColor: 'transparent',
-              color: '#089981',
-              border: '1px solid rgba(8, 153, 129, 0.45)',
+              color: 'var(--tv-up)',
+              border: '1px solid var(--tv-up)',
               borderRadius: '4px',
-              padding: '4px 8px',
+              padding: '4px 7px',
               fontWeight: 600,
               fontSize: '11px',
               cursor: 'pointer',
               display: 'flex',
               alignItems: 'center',
-              gap: '5px',
+              gap: '4px',
+              whiteSpace: 'nowrap',
               transition: 'background-color 0.15s ease'
             }}
-            onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'rgba(8, 153, 129, 0.12)')}
+            onMouseEnter={(e) => (e.currentTarget.style.backgroundColor = 'var(--tv-up-bg)')}
             onMouseLeave={(e) => (e.currentTarget.style.backgroundColor = 'transparent')}
             title="Open Weltrade Safe Vault & Cabinet (Zero-Fee Internal Transfers)"
           >
-            <Shield size={13} />
-            <span>Safe Vault</span>
+            <Shield size={12} />
+            <span>Vault</span>
           </button>
 
-          {/* Settings */}
-          <button style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-secondary)', padding: '5px', cursor: 'pointer' }} title="Chart settings">
-            <Settings size={17} />
+          {/* Settings (Opens Theme & Appearance Studio) */}
+          <button
+            onClick={() => setThemeModalOpen(true)}
+            style={{ background: themeModalOpen ? 'var(--tv-bg-hover)' : 'transparent', border: 'none', color: 'var(--tv-text-secondary)', padding: '5px', borderRadius: '4px', cursor: 'pointer', display: 'flex' }}
+            title="Chart theme & appearance settings"
+          >
+            <Settings size={16} />
           </button>
 
           {/* Fullscreen */}
@@ -1457,51 +1863,102 @@ export default function App() {
               if (!document.fullscreenElement) document.documentElement.requestFullscreen();
               else document.exitFullscreen();
             }}
-            style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-secondary)', padding: '5px', cursor: 'pointer' }}
+            style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-secondary)', padding: '5px', borderRadius: '4px', cursor: 'pointer', display: 'flex' }}
             title="Fullscreen"
           >
-            <Maximize2 size={17} />
+            <Maximize2 size={16} />
           </button>
 
-          {/* Snapshot */}
-          <button style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-secondary)', padding: '5px', cursor: 'pointer' }} title="Take screenshot">
-            <Camera size={17} />
+          {/* Snapshot (PNG Download via Lightweight Charts takeScreenshot) */}
+          <button
+            onClick={handleTakeChartSnapshot}
+            style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-secondary)', padding: '5px', borderRadius: '4px', cursor: 'pointer', display: 'flex' }}
+            title="Save chart PNG screenshot"
+          >
+            <Camera size={16} />
           </button>
 
           {/* Trade Button (TradingView Style) */}
           <button
             onClick={() => setShowTerminal(prev => !prev)}
             style={{
-              backgroundColor: showTerminal ? '#1e53e5' : 'var(--tv-accent)',
+              backgroundColor: showTerminal ? 'var(--tv-accent-hover)' : 'var(--tv-accent)',
               color: '#fff',
               border: 'none',
               borderRadius: '4px',
-              padding: '6px 14px',
+              padding: '5px 11px',
               fontWeight: 700,
-              fontSize: '13px',
+              fontSize: '12px',
               cursor: 'pointer',
               display: 'flex',
               alignItems: 'center',
-              gap: '6px',
+              gap: '5px',
+              whiteSpace: 'nowrap',
               transition: 'background-color 0.15s'
             }}
           >
             <span>Trade</span>
-            {positions.length > 0 && (
+            {activePositions.length > 0 && (
               <span style={{
-                background: '#fff',
-                color: 'var(--tv-accent)',
-                borderRadius: '10px',
-                padding: '1px 6px',
-                fontSize: '10px',
-                fontWeight: 'bold'
+                background: '#fff', color: 'var(--tv-accent)', borderRadius: '10px',
+                padding: '1px 5px', fontSize: '10px', fontWeight: 'bold'
               }}>
-                {positions.length}
+                {activePositions.length}
               </span>
             )}
           </button>
         </div>
       </div>
+
+      {isReplayMode && (
+        <ReplayBar
+          symbol={symbol}
+          timeframe={timeframe}
+          cursorMsc={replayCursorMsc}
+          earliestMsc={replayEarliestMsc}
+          latestMsc={replayLatestMsc}
+          isPlaying={replayIsPlaying}
+          playbackMode={replayPlaybackMode}
+          speed={replaySpeed}
+          cutArmed={replayCutArmed}
+          bid={replayBidAsk.bid}
+          ask={replayBidAsk.ask}
+          accuracyPct={replayAccuracyPct}
+          verifiedBarsTotal={replayVerifiedBarsTotal}
+          replayBalance={replayAccount.balance}
+          replayEquity={replayAccount.equity}
+          replayProfit={replayAccount.profit}
+          hasData={replayHasData}
+          onToggleCut={handleToggleCutMode}
+          onTogglePlay={() => {
+            if (replayIsPlaying) sendReplayWs({ action: 'pause' });
+            else sendReplayWs({ action: 'play', speed: replaySpeed, playback_mode: replayPlaybackMode });
+          }}
+          onStepTick={(count = 1) => sendReplayWs({ action: 'step_ticks', count })}
+          onStepBar={(delta) => sendReplayWs({ action: 'step_bars', delta, step_tf: timeframe })}
+          onChangeMode={(mode) => {
+            setReplayPlaybackMode(mode);
+            const nextSpeed = mode === 'bars' ? 1 : 10;
+            setReplaySpeed(nextSpeed);
+            sendReplayWs({ action: 'set_speed', playback_mode: mode, speed: nextSpeed });
+          }}
+          onChangeSpeed={(sp) => {
+            setReplaySpeed(sp);
+            sendReplayWs({ action: 'set_speed', playback_mode: replayPlaybackMode, speed: sp });
+          }}
+          onSeekMsc={handleReplaySeekMsc}
+          onResetAccount={async (bal) => {
+            const res = await fetch('http://127.0.0.1:8002/api/replay/broker/reset', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ initial_balance: bal })
+            });
+            if (res.ok) applyReplayBrokerSnapshot(await res.json());
+          }}
+          onOpenDataManager={() => setTickDataModalOpen(true)}
+          onOpenCrosscheck={() => setCrosscheckModalOpen(true)}
+          onExitReplay={() => setIsReplayMode(false)}
+        />
+      )}
 
       {/* ─────────────────────────────────────────────────────────────
           2. MAIN BODY (Left Toolbar + Chart + Watchlist + Icon Rail)
@@ -1652,25 +2109,42 @@ export default function App() {
           </button>
 
           {/* Lock all */}
-          <button style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-secondary)', padding: '8px', cursor: 'pointer' }} title="Lock all drawing tools">
+          <button
+            onClick={() => setDrawingsLocked(prev => !prev)}
+            style={{
+              background: drawingsLocked ? 'rgba(255, 215, 0, 0.18)' : 'transparent',
+              border: drawingsLocked ? '1px solid #ffd700' : 'none',
+              color: drawingsLocked ? '#ffd700' : 'var(--tv-text-secondary)',
+              padding: '8px', borderRadius: '4px', cursor: 'pointer'
+            }}
+            title={drawingsLocked ? "Unlock all drawings" : "Lock all drawings"}
+          >
             <Lock size={18} />
           </button>
 
           {/* Hide all drawings */}
-          <button style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-secondary)', padding: '8px', cursor: 'pointer' }} title="Hide drawings">
-            <Eye size={18} />
+          <button
+            onClick={() => setDrawingsHidden(prev => !prev)}
+            style={{
+              background: drawingsHidden ? 'rgba(41, 98, 255, 0.2)' : 'transparent',
+              border: drawingsHidden ? '1px solid #2962ff' : 'none',
+              color: drawingsHidden ? '#2962ff' : 'var(--tv-text-secondary)',
+              padding: '8px', borderRadius: '4px', cursor: 'pointer'
+            }}
+            title={drawingsHidden ? "Show all drawings" : "Hide all drawings"}
+          >
+            {drawingsHidden ? <EyeOff size={18} /> : <Eye size={18} />}
           </button>
 
           {/* Trash / Delete all */}
           <button
             onClick={() => {
-              if (window.confirm("Remove all drawings on " + symbol + "?")) {
-                localStorage.removeItem(`drawings_${symbol}`);
-                window.location.reload();
+              if (window.confirm("Remove all drawings on " + symbol.replace(/_/g, ' ') + "?")) {
+                setClearDrawingsTrigger(c => c + 1);
               }
             }}
             style={{ background: 'transparent', border: 'none', color: 'var(--tv-text-secondary)', padding: '8px', cursor: 'pointer' }}
-            title="Remove all drawings"
+            title="Remove all drawings on this symbol"
           >
             <Trash2 size={18} />
           </button>
@@ -1828,8 +2302,24 @@ export default function App() {
                   timeframe={htfTimeframe}
                   showVolume={false}
                   showMarketStructure={true}
-                  positions={positions}
-                  pendingOrders={pendingOrders}
+                  activeTool={activeTool}
+                  onToolDeactivate={handleToolDeactivate}
+                  onDrawingsUpdate={handleDrawingsUpdate}
+                  onOrderSuccess={handleOrderSuccess}
+                  positions={activePositions}
+                  pendingOrders={activePendingOrders}
+                  isMagnetOn={isMagnetOn}
+                  isReplay={isReplayMode}
+                  replayBars={replayHtfBars.length > 0 ? replayHtfBars : replayBars}
+                  replaySnapshotSeq={replaySnapshotSeq}
+                  replayTickUpdate={htfTimeframe === timeframe ? replayTickUpdate : replayHtfTickUpdate}
+                  replayCursorMsc={replayCursorMsc}
+                  replayBidAsk={replayBidAsk}
+                  drawingsLocked={drawingsLocked}
+                  drawingsHidden={drawingsHidden}
+                  drawingsSyncVersion={drawingsSyncVersion}
+                  clearDrawingsTrigger={clearDrawingsTrigger}
+                  chartTheme={chartTheme}
                 />
               </div>
             )}
@@ -1839,12 +2329,37 @@ export default function App() {
               {layoutMode === 'dual' && (
                 <div style={{
                   position: 'absolute', top: 8, left: 12, zIndex: 20,
-                  backgroundColor: 'rgba(19, 23, 34, 0.88)', backdropFilter: 'blur(4px)',
+                  backgroundColor: 'var(--tv-bg-overlay)', backdropFilter: 'blur(4px)',
                   border: '1px solid var(--tv-border)', borderRadius: '4px',
-                  padding: '3px 8px', fontSize: '11px', fontWeight: 700, color: '#089981',
-                  boxShadow: '0 4px 12px rgba(0,0,0,0.4)'
+                  padding: '3px 8px', fontSize: '11px', fontWeight: 700, color: 'var(--tv-up)',
+                  boxShadow: 'var(--tv-shadow-sm)'
                 }}>
                   LTF SNIPER ({timeframe})
+                </div>
+              )}
+
+              {isReplayMode && !replayHasData && (
+                <div style={{
+                  position: 'absolute', inset: 0, zIndex: 40,
+                  backgroundColor: 'var(--tv-bg-overlay)', backdropFilter: 'blur(3px)',
+                  display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 12
+                }}>
+                  <Database size={36} color="var(--tv-accent)" />
+                  <div style={{ fontSize: 16, fontWeight: 700, color: 'var(--tv-text-primary)' }}>
+                    No Tick Data Downloaded Yet for {symbol.replace(/_/g, ' ')}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--tv-text-secondary)', maxWidth: 440, textAlign: 'center' }}>
+                    Open the Tick DB Manager to download verified MT5 real ticks for this symbol, or switch to a symbol that already has tick data loaded.
+                  </div>
+                  <button
+                    onClick={() => setTickDataModalOpen(true)}
+                    style={{
+                      background: 'var(--tv-accent)', color: '#fff', border: 'none', borderRadius: 6,
+                      padding: '8px 18px', fontSize: 13, fontWeight: 700, cursor: 'pointer'
+                    }}
+                  >
+                    Open Verified Tick DB &amp; Downloader
+                  </button>
                 </div>
               )}
               <ChartComponent
@@ -1858,11 +2373,25 @@ export default function App() {
                 onTick={handleTick}
                 onWatchlistUpdate={handleWatchlistUpdate}
                 onOrderSuccess={handleOrderSuccess}
-                positions={positions}
-                pendingOrders={pendingOrders}
+                positions={activePositions}
+                pendingOrders={activePendingOrders}
                 onCandleAccuracyUpdate={setCandleAccuracy}
                 isMagnetOn={isMagnetOn}
                 suggestedTrade={suggestedTrade}
+                isReplay={isReplayMode}
+                replayBars={replayBars}
+                replaySnapshotSeq={replaySnapshotSeq}
+                replayTickUpdate={replayTickUpdate}
+                replayCursorMsc={replayCursorMsc}
+                replayBidAsk={replayBidAsk}
+                replayCutArmed={replayCutArmed}
+                onReplayCutSelect={handleReplayCutSelect}
+                drawingsLocked={drawingsLocked}
+                drawingsHidden={drawingsHidden}
+                drawingsSyncVersion={drawingsSyncVersion}
+                clearDrawingsTrigger={clearDrawingsTrigger}
+                chartTheme={chartTheme}
+                onChartReady={(c) => { mainChartApiRef.current = c; }}
               />
             </div>
           </div>
@@ -2465,52 +2994,35 @@ export default function App() {
                 fontSize: '13px'
               }}
             >
-              Positions ({positions.length})
+              {isReplayMode ? 'Replay Positions' : 'Positions'} ({activePositions.length})
             </button>
             <button
               onClick={() => setTerminalTab('orders')}
               style={{
-                padding: '8px 16px',
-                background: 'transparent',
-                border: 'none',
+                padding: '8px 16px', background: 'transparent', border: 'none',
                 color: terminalTab === 'orders' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
                 borderBottom: terminalTab === 'orders' ? '2px solid var(--tv-accent)' : '2px solid transparent',
-                cursor: 'pointer',
-                fontWeight: 600,
-                fontSize: '13px',
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px'
+                cursor: 'pointer', fontWeight: 600, fontSize: '13px',
+                display: 'flex', alignItems: 'center', gap: '6px'
               }}
             >
               <span>Pending Orders</span>
-              {pendingOrders.length > 0 && (
-                <span style={{
-                  background: '#ff9800',
-                  color: '#000',
-                  borderRadius: '10px',
-                  padding: '1px 6px',
-                  fontSize: '10px',
-                  fontWeight: 'bold'
-                }}>
-                  {pendingOrders.length}
+              {activePendingOrders.length > 0 && (
+                <span style={{ background: '#ff9800', color: '#000', borderRadius: '10px', padding: '1px 6px', fontSize: '10px', fontWeight: 'bold' }}>
+                  {activePendingOrders.length}
                 </span>
               )}
             </button>
             <button
               onClick={() => setTerminalTab('history')}
               style={{
-                padding: '8px 16px',
-                background: 'transparent',
-                border: 'none',
+                padding: '8px 16px', background: 'transparent', border: 'none',
                 color: terminalTab === 'history' ? 'var(--tv-accent)' : 'var(--tv-text-secondary)',
                 borderBottom: terminalTab === 'history' ? '2px solid var(--tv-accent)' : '2px solid transparent',
-                cursor: 'pointer',
-                fontWeight: 600,
-                fontSize: '13px'
+                cursor: 'pointer', fontWeight: 600, fontSize: '13px'
               }}
             >
-              History {history.length > 0 && `(${history.length})`}
+              History {activeHistory.length > 0 && `(${activeHistory.length})`}
             </button>
             <button
               onClick={() => {
@@ -2531,22 +3043,22 @@ export default function App() {
                 gap: '6px'
               }}
             >
-              <span>🎯 100Q Sniper Suggester (11)</span>
-              {scannerSignals.filter(s => s.status === 'CONFIRMED SIGNAL').length > 0 ? (
+              <Target size={13} />
+              <span>100Q Sniper Suggester (11)</span>
+              {scannerSignals.filter(s => s.actionable).length > 0 ? (
                 <span style={{
-                  backgroundColor: '#089981',
+                  backgroundColor: 'var(--tv-up)',
                   color: '#fff',
                   borderRadius: '10px',
                   padding: '1px 6px',
                   fontSize: '10px',
-                  fontWeight: 700,
-                  boxShadow: '0 0 6px #089981'
+                  fontWeight: 700
                 }}>
-                  {scannerSignals.filter(s => s.status === 'CONFIRMED SIGNAL').length} LIVE
+                  {scannerSignals.filter(s => s.actionable).length} LIVE
                 </span>
               ) : (
                 <span style={{
-                  backgroundColor: 'rgba(255,255,255,0.08)',
+                  backgroundColor: 'var(--tv-bg-tertiary)',
                   color: 'var(--tv-text-secondary)',
                   borderRadius: '10px',
                   padding: '1px 5px',
@@ -2572,7 +3084,8 @@ export default function App() {
                 gap: '6px'
               }}
             >
-              <span>⚡ Synthetics Radar (41)</span>
+              <Zap size={13} />
+              <span>Synthetics Radar (41)</span>
             </button>
             <button
               onClick={() => setShowTerminal(false)}
@@ -2607,22 +3120,17 @@ export default function App() {
                     <th style={{ padding: '6px 14px', fontWeight: 500, textAlign: 'center' }}>
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px' }}>
                         <span>Trade Actions</span>
-                        {positions.length > 0 && (
+                        {activePositions.length > 0 && (
                           <button
                             onClick={handlePanicCloseAll}
                             style={{
-                              backgroundColor: 'rgba(242, 54, 69, 0.2)',
-                              color: '#f23645',
-                              border: '1px solid #f23645',
-                              borderRadius: '4px',
-                              padding: '2px 6px',
-                              fontSize: '10px',
-                              fontWeight: 700,
-                              cursor: 'pointer'
+                              backgroundColor: 'var(--tv-down-bg)', color: 'var(--tv-down)',
+                              border: '1px solid var(--tv-down)', borderRadius: '4px', padding: '2px 6px',
+                              fontSize: '10px', fontWeight: 700, cursor: 'pointer'
                             }}
                             title="Panic close all open positions"
                           >
-                            🚨 Flatten All
+                            Flatten All
                           </button>
                         )}
                       </div>
@@ -2630,14 +3138,14 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {positions.length === 0 ? (
+                  {activePositions.length === 0 ? (
                     <tr>
                       <td colSpan={10} style={{ padding: '30px', textAlign: 'center', color: 'var(--tv-text-secondary)' }}>
-                        No open positions on MT5 account.
+                        {isReplayMode ? 'No open positions in Replay Simulator.' : 'No open positions on MT5 account.'}
                       </td>
                     </tr>
                   ) : (
-                    positions.map(p => {
+                    activePositions.map(p => {
                       const isBuy = p.type === 'Buy';
                       return (
                         <tr key={p.ticket} style={{ borderBottom: '1px solid var(--tv-border-subtle)' }}>
@@ -2841,14 +3349,14 @@ export default function App() {
                   </tr>
                 </thead>
                 <tbody>
-                  {pendingOrders.length === 0 ? (
+                  {activePendingOrders.length === 0 ? (
                     <tr>
                       <td colSpan={10} style={{ padding: '30px', textAlign: 'center', color: 'var(--tv-text-secondary)' }}>
                         No active pending orders (Buy Stop / Sell Stop / Limit / On Close).
                       </td>
                     </tr>
                   ) : (
-                    pendingOrders.map(o => {
+                    activePendingOrders.map(o => {
                       const isStop = o.type.toLowerCase().includes('stop');
                       const isClose = o.type.toLowerCase().includes('close');
                       const isBuy = o.type.toLowerCase().includes('buy');
@@ -2955,26 +3463,26 @@ export default function App() {
                 }}>
                   <div>
                     <span style={{ color: 'var(--tv-text-secondary)', marginRight: '6px' }}>Total Closed:</span>
-                    <strong style={{ color: '#fff' }}>{history.length}</strong>
+                    <strong style={{ color: '#fff' }}>{activeHistory.length}</strong>
                   </div>
                   <div>
                     <span style={{ color: 'var(--tv-text-secondary)', marginRight: '6px' }}>Wins:</span>
-                    <strong style={{ color: '#089981' }}>{history.filter(h => h.profit > 0).length}</strong>
+                    <strong style={{ color: '#089981' }}>{activeHistory.filter(h => h.profit > 0).length}</strong>
                   </div>
                   <div>
                     <span style={{ color: 'var(--tv-text-secondary)', marginRight: '6px' }}>Losses:</span>
-                    <strong style={{ color: '#f23645' }}>{history.filter(h => h.profit < 0).length}</strong>
+                    <strong style={{ color: '#f23645' }}>{activeHistory.filter(h => h.profit < 0).length}</strong>
                   </div>
                   <div>
                     <span style={{ color: 'var(--tv-text-secondary)', marginRight: '6px' }}>Win Rate:</span>
-                    <strong style={{ color: history.length ? (history.filter(h => h.profit > 0).length / history.length >= 0.5 ? '#089981' : '#f23645') : '#fff' }}>
-                      {history.length ? `${Math.round((history.filter(h => h.profit > 0).length / history.length) * 100)}%` : '0%'}
+                    <strong style={{ color: activeHistory.length ? (activeHistory.filter(h => h.profit > 0).length / activeHistory.length >= 0.5 ? '#089981' : '#f23645') : '#fff' }}>
+                      {activeHistory.length ? `${Math.round((activeHistory.filter(h => h.profit > 0).length / activeHistory.length) * 100)}%` : '0%'}
                     </strong>
                   </div>
                   <div>
                     <span style={{ color: 'var(--tv-text-secondary)', marginRight: '6px' }}>Net Realized PnL:</span>
-                    <strong style={{ color: history.reduce((acc, h) => acc + h.profit, 0) >= 0 ? '#089981' : '#f23645' }}>
-                      ${history.reduce((acc, h) => acc + h.profit, 0).toFixed(2)}
+                    <strong style={{ color: activeHistory.reduce((acc, h) => acc + h.profit, 0) >= 0 ? '#089981' : '#f23645' }}>
+                      ${activeHistory.reduce((acc, h) => acc + h.profit, 0).toFixed(2)}
                     </strong>
                   </div>
                 </div>
@@ -2993,14 +3501,14 @@ export default function App() {
                     </tr>
                   </thead>
                   <tbody>
-                    {history.length === 0 ? (
+                    {activeHistory.length === 0 ? (
                       <tr>
                         <td colSpan={8} style={{ padding: '30px', textAlign: 'center', color: 'var(--tv-text-secondary)' }}>
-                          No recent closed trades in account history.
+                          No recent closed trades in {isReplayMode ? 'replay' : 'account'} history.
                         </td>
                       </tr>
                     ) : (
-                      history.map((h, idx) => {
+                      activeHistory.map((h, idx) => {
                         const isWin = h.profit > 0;
                         const isLoss = h.profit < 0;
                         const dateStr = new Date(h.time * 1000).toLocaleString([], {
@@ -3082,15 +3590,17 @@ export default function App() {
                       </span>
                     </div>
                     <span style={{
-                      backgroundColor: 'rgba(8, 153, 129, 0.15)',
-                      color: '#089981',
-                      border: '1px solid rgba(8, 153, 129, 0.3)',
+                      backgroundColor: isReplayMode ? 'var(--tv-warn-bg)' : 'rgba(8, 153, 129, 0.15)',
+                      color: isReplayMode ? 'var(--tv-warn)' : '#089981',
+                      border: isReplayMode ? '1px solid var(--tv-warn)' : '1px solid rgba(8, 153, 129, 0.3)',
                       borderRadius: '4px',
                       padding: '2px 8px',
                       fontSize: '11px',
                       fontWeight: 600
                     }}>
-                      Strict Zero-AI (11 Synthetics)
+                      {isReplayMode && replayCursorMsc > 0
+                        ? `Replay Cursor: ${new Date(replayCursorMsc).toISOString().slice(0, 19).replace('T', ' ')} UTC`
+                        : 'Strict Zero-AI (11 Synthetics)'}
                     </span>
                     <span style={{ color: 'var(--tv-text-secondary)', fontSize: '11px' }}>
                       Monitoring: FX Vol 20/40/60 • SFX Vol 20/40/60 • FlipX 1 to 5
@@ -3114,10 +3624,10 @@ export default function App() {
                         cursor: 'pointer',
                         transition: 'all 0.15s ease'
                       }}
-                      title="View Verified 6-Month Backtest Audit Proof (16,180 Trades, 73.1% Win Rate)"
+                      title="View Year-1 Tick-Verified 11-Symbol Backtest Audit"
                     >
                       <Award size={14} color="#ffb300" />
-                      <span>📊 View Strict Backtest Proof (73.1% WR)</span>
+                      <span>Year-1 Tick Audit</span>
                     </button>
 
                     <button
@@ -3562,7 +4072,7 @@ export default function App() {
       )}
 
       {/* Bottom Status Bar */}
-      <div style={{
+      <div className="tabular-nums" style={{
         height: '28px',
         borderTop: '1px solid var(--tv-border)',
         backgroundColor: 'var(--tv-bg-primary)',
@@ -3570,7 +4080,7 @@ export default function App() {
         alignItems: 'center',
         padding: '0 14px',
         fontSize: '11px',
-        gap: '16px',
+        gap: '14px',
         color: 'var(--tv-text-secondary)',
         fontWeight: 500
       }}>
@@ -3580,8 +4090,7 @@ export default function App() {
             width: '7px',
             height: '7px',
             borderRadius: '50%',
-            backgroundColor: account ? '#089981' : '#f23645',
-            boxShadow: account ? '0 0 6px #089981' : '0 0 6px #f23645'
+            backgroundColor: account ? 'var(--tv-up)' : 'var(--tv-down)'
           }} />
           <span style={{ color: 'var(--tv-text-primary)' }}>
             {account ? 'MT5 Connected' : 'MT5 Disconnected'}
@@ -3599,18 +4108,17 @@ export default function App() {
             cursor: 'pointer',
             padding: '2px 8px',
             borderRadius: '4px',
-            backgroundColor: candleAccuracy.status === 'verified' ? 'rgba(8, 153, 129, 0.12)' : 'rgba(255, 152, 0, 0.12)',
-            border: `1px solid ${candleAccuracy.status === 'verified' ? 'rgba(8, 153, 129, 0.3)' : 'rgba(255, 152, 0, 0.3)'}`
+            backgroundColor: candleAccuracy.status === 'verified' ? 'var(--tv-up-bg)' : 'var(--tv-warn-bg)',
+            border: `1px solid ${candleAccuracy.status === 'verified' ? 'var(--tv-up)' : 'var(--tv-warn)'}`
           }}
         >
           <div style={{
             width: '6px',
             height: '6px',
             borderRadius: '50%',
-            backgroundColor: candleAccuracy.status === 'verified' ? '#089981' : '#ff9800',
-            boxShadow: candleAccuracy.status === 'verified' ? '0 0 6px #089981' : '0 0 6px #ff9800'
+            backgroundColor: candleAccuracy.status === 'verified' ? 'var(--tv-up)' : 'var(--tv-warn)'
           }} />
-          <span style={{ color: candleAccuracy.status === 'verified' ? '#089981' : '#ff9800', fontWeight: 600 }}>
+          <span style={{ color: candleAccuracy.status === 'verified' ? 'var(--tv-up)' : 'var(--tv-warn)', fontWeight: 600 }}>
             {isVerifying ? 'Verifying with MT5...' : candleAccuracy.status === 'verified' ? 'Candles: 100% In-Sync' : 'Candles: Syncing...'}
           </span>
           <span style={{ color: 'var(--tv-text-muted)', fontSize: '10px' }}>
@@ -3620,41 +4128,42 @@ export default function App() {
 
         {/* Account Info and Quick Switch */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-          <span>{account?.server || 'Weltrade-Real'} {account?.login ? `(#${account.login})` : ''}</span>
-          <button
-            onClick={() => {
-              setTargetLogin(account?.login ? String(account.login) : '34967194');
-              setTargetServer(account?.server || 'Weltrade-Real');
-              setAccountModalOpen(true);
-            }}
-            style={{
-              backgroundColor: 'rgba(255, 255, 255, 0.08)',
-              color: 'var(--tv-text-secondary)',
-              border: '1px solid var(--tv-border)',
-              borderRadius: '3px',
-              padding: '1px 6px',
-              fontSize: '10px',
-              cursor: 'pointer',
-              fontWeight: 600
-            }}
-            title="Switch MT5 Account"
-          >
-            🔄 Switch
-          </button>
+          <span style={{ color: isReplayMode ? 'var(--tv-warn)' : undefined, fontWeight: isReplayMode ? 700 : 400 }}>
+            {activeAccount?.server || 'Weltrade-Real'} {activeAccount?.login ? `(#${activeAccount.login})` : ''}
+          </span>
+          {!isReplayMode && (
+            <button
+              onClick={() => {
+                setTargetLogin(account?.login ? String(account.login) : '34967194');
+                setTargetServer(account?.server || 'Weltrade-Real');
+                setAccountModalOpen(true);
+              }}
+              style={{
+                backgroundColor: 'var(--tv-bg-tertiary)', color: 'var(--tv-text-primary)',
+                border: '1px solid var(--tv-border)', borderRadius: '3px', padding: '1px 6px',
+                fontSize: '10px', cursor: 'pointer', fontWeight: 600,
+                display: 'inline-flex', alignItems: 'center', gap: '4px'
+              }}
+              title="Switch MT5 Account"
+            >
+              <RefreshCw size={10} />
+              <span>Switch</span>
+            </button>
+          )}
         </div>
 
         {/* Live Broker Ping */}
         <span style={{ color: 'var(--tv-text-muted)' }}>
-          ⚡ {account?.ping_ms ? `${account.ping_ms}ms Ping` : '195ms Ping'}
+          {isReplayMode ? 'Local Parquet Tick Engine' : `${account?.ping_ms ? `${account.ping_ms}ms Ping` : '195ms Ping'}`}
         </span>
-        {account?.name && <span style={{ color: 'var(--tv-text-muted)' }}>· {account.name}</span>}
+        {activeAccount?.name && <span style={{ color: 'var(--tv-text-muted)' }}>· {activeAccount.name}</span>}
 
         <div style={{ width: '1px', height: '14px', background: 'var(--tv-border)' }} />
 
-        <span>Balance: <strong style={{ color: 'var(--tv-text-primary)' }}>{account ? account.balance.toFixed(2) : '-'} {account?.currency || 'USD'}</strong></span>
-        <span>Equity: <strong style={{ color: 'var(--tv-text-primary)' }}>{account ? account.equity.toFixed(2) : '-'}</strong></span>
-        <span>Free Margin: <strong style={{ color: 'var(--tv-text-primary)' }}>{account ? account.margin_free.toFixed(2) : '-'}</strong></span>
-        {account?.leverage && <span>Leverage: <strong style={{ color: 'var(--tv-text-primary)' }}>1:{account.leverage}</strong></span>}
+        <span>Balance: <strong style={{ color: 'var(--tv-text-primary)' }}>{activeAccount ? activeAccount.balance.toFixed(2) : '-'} {activeAccount?.currency || 'USD'}</strong></span>
+        <span>Equity: <strong style={{ color: 'var(--tv-text-primary)' }}>{activeAccount ? activeAccount.equity.toFixed(2) : '-'}</strong></span>
+        <span>Free Margin: <strong style={{ color: 'var(--tv-text-primary)' }}>{activeAccount ? activeAccount.margin_free.toFixed(2) : '-'}</strong></span>
+        {activeAccount?.leverage && <span>Leverage: <strong style={{ color: 'var(--tv-text-primary)' }}>1:{activeAccount.leverage}</strong></span>}
 
         <button
           onClick={() => setShowTerminal(prev => !prev)}
@@ -3719,10 +4228,12 @@ export default function App() {
                 <Award size={20} color="#ffb300" />
                 <div>
                   <div style={{ fontSize: '15px', fontWeight: 700, color: '#fff' }}>
-                    Strict 100-Question Rule-Based Backtest Audit (6 Months)
+                    {backtestProofData.source === 'year1_tick_replay'
+                      ? `100-Question Suggester — Year-1 Exact-Tick Replay Audit (${backtestProofData.elapsed_sec}s)`
+                      : 'Strict 100-Question Rule-Based Backtest Audit'}
                   </div>
                   <div style={{ fontSize: '11px', color: 'var(--tv-text-secondary)', marginTop: '2px' }}>
-                    Zero-AI • Zero-Lookahead • Point-in-Time • Full Broker Spreads • Universe: 11 Synthetics
+                    Zero-AI • Zero-Lookahead • Two-Stage M1 Bounds + Raw Parquet Ticks • {backtestProofData.m15_bars_scanned ? `${backtestProofData.m15_bars_scanned.toLocaleString()} M15 Bars · ` : ''}11 Synthetics
                   </div>
                 </div>
               </div>
@@ -3794,31 +4305,41 @@ export default function App() {
               }}>
                 <strong style={{ color: '#2962ff' }}>Strict 100-Question Rules Enforced:</strong>
                 <ul style={{ margin: '6px 0 0 16px', padding: 0 }}>
-                  <li><strong>H1 Macro Trend (Q4/Q14):</strong> Trades only taken aligned with 20 EMA trend bias.</li>
+                  <li><strong>H1 Macro Trend + Dual Slope (Q4/Q14):</strong> Trades only taken aligned with 20 EMA bias when 3-bar slope &gt; 0.35 ATR and 6-bar slope &gt; 0.25 ATR.</li>
                   <li><strong>M15 5-Bar Fractal Pivots (Q5/Q8/Q20):</strong> Support/Resistance shelves detected via HH/HL/LH/LL swings.</li>
-                  <li><strong>Broken Shelf Retest (Q70/Q79):</strong> Previous resistance flipped to support (BUY) or support flipped to resistance (SELL).</li>
+                  <li><strong>Precision Limit @ Shelf (Q70/Q79):</strong> Both confirmed zone rejections and approaching pullbacks arm passive Limit orders directly at the broken shelf (zero market-chase slippage).</li>
                   <li><strong>Touch #2 Protected Wick (Lesson 2):</strong> Absorption confirmed when Touch #2 holds strictly within Touch #1 outer wick tip.</li>
-                  <li><strong>Structural SL (Q31):</strong> Stop Loss tucked behind wick tip + spread + 0.15 ATR buffer.</li>
-                  <li><strong>Q93 Fast Breakeven Lock:</strong> SL moved to Breakeven (+0.1R) as soon as price reaches Obstacle #1 or +1.3R.</li>
+                  <li><strong>Structural SL (Q31):</strong> Stop Loss tucked behind swing base / wick tip + spread + 0.85 ATR structural buffer.</li>
+                  <li><strong>Q93 Fast Breakeven Lock:</strong> SL moved to Breakeven (+0.1R) as soon as price reaches +1.0R.</li>
                 </ul>
               </div>
 
-              {/* Quant Analyst: Approaching vs Confirmed Comparison */}
-              {backtestProofData.quant_comparison && (
+              {/* Strategy Execution Comparison (Real Year-1 Tick Replay OR Quant Baseline) */}
+              {(backtestProofData.strategy_comparison || backtestProofData.quant_comparison) && (
                 <div style={{ marginBottom: '20px', border: '1px solid #00bcd4', borderRadius: '6px', overflow: 'hidden', backgroundColor: 'rgba(0, 188, 212, 0.04)' }}>
                   <div style={{ padding: '10px 14px', background: 'rgba(0, 188, 212, 0.15)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                     <span style={{ fontWeight: 700, color: '#00bcd4', fontSize: '13px' }}>
-                      🔬 Quant Analyst: "Approaching" Limit vs "Confirmed" Close Execution (7,662 Events Backtested)
+                      {backtestProofData.strategy_comparison
+                        ? 'Year-1 Exact-Tick Strategy Comparison (Zero Lookahead)'
+                        : 'Quant Analyst: Approaching Limit vs Confirmed Close Execution'}
                     </span>
-                    <span style={{ fontSize: '11px', color: '#fff', background: '#1e222d', padding: '2px 8px', borderRadius: '3px' }}>
-                      Shelf Reach Rate: {backtestProofData.quant_comparison.reached_shelf_pct}%
-                    </span>
+                    <button
+                      onClick={runFreshYear1Backtest}
+                      disabled={year1Running}
+                      style={{
+                        background: 'var(--tv-accent)', color: '#fff', border: 'none',
+                        borderRadius: '4px', padding: '4px 10px', fontSize: '11px', fontWeight: 700,
+                        cursor: year1Running ? 'wait' : 'pointer'
+                      }}
+                    >
+                      {year1Running ? 'Running Year-1 Ticks...' : 'Re-run Year-1 Tick Backtest'}
+                    </button>
                   </div>
-                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px', textAlign: 'left' }}>
+                  <table className="tabular-nums" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px', textAlign: 'left', fontFamily: 'var(--tv-font-mono)' }}>
                     <thead>
                       <tr style={{ background: '#131722', color: 'var(--tv-text-secondary)', height: '32px', borderBottom: '1px solid #2a2e39' }}>
                         <th style={{ padding: '6px 14px' }}>EXECUTION STRATEGY</th>
-                        <th style={{ padding: '6px 14px' }}>TOTAL TRADES</th>
+                        <th style={{ padding: '6px 14px' }}>TRADES</th>
                         <th style={{ padding: '6px 14px' }}>CLEAN WINS</th>
                         <th style={{ padding: '6px 14px' }}>Q93 BE LOCK</th>
                         <th style={{ padding: '6px 14px' }}>LOSSES</th>
@@ -3828,42 +4349,26 @@ export default function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      <tr style={{ borderBottom: '1px solid #2a2e39', background: 'rgba(0, 188, 212, 0.08)' }}>
-                        <td style={{ padding: '8px 14px', fontWeight: 700, color: '#00bcd4' }}>
-                          🎯 Limit Order @ Shelf (On Approach)
-                        </td>
-                        <td style={{ padding: '8px 14px' }}>{backtestProofData.quant_comparison.limit_at_shelf.trades}</td>
-                        <td style={{ padding: '8px 14px', color: '#089981' }}>{backtestProofData.quant_comparison.limit_at_shelf.clean_wins} ({backtestProofData.quant_comparison.limit_at_shelf.win_rate_pct}%)</td>
-                        <td style={{ padding: '8px 14px', color: '#ffb300' }}>{backtestProofData.quant_comparison.limit_at_shelf.be_protected}</td>
-                        <td style={{ padding: '8px 14px', color: '#f23645' }}>{backtestProofData.quant_comparison.limit_at_shelf.losses}</td>
-                        <td style={{ padding: '8px 14px', fontWeight: 700, color: '#00bcd4' }}>{backtestProofData.quant_comparison.limit_at_shelf.protected_win_rate_pct}%</td>
-                        <td style={{ padding: '8px 14px', fontWeight: 800, color: '#089981' }}>+{backtestProofData.quant_comparison.limit_at_shelf.net_realized_r} R</td>
-                        <td style={{ padding: '8px 14px', fontWeight: 800, color: '#ffb300' }}>{backtestProofData.quant_comparison.limit_at_shelf.profit_factor}</td>
-                      </tr>
-                      <tr style={{ borderBottom: '1px solid #2a2e39' }}>
-                        <td style={{ padding: '8px 14px', fontWeight: 600, color: '#fff' }}>
-                          ⚡ Confirmed Rejection Close
-                        </td>
-                        <td style={{ padding: '8px 14px' }}>{backtestProofData.quant_comparison.confirmed_close.trades}</td>
-                        <td style={{ padding: '8px 14px', color: '#089981' }}>{backtestProofData.quant_comparison.confirmed_close.clean_wins} ({backtestProofData.quant_comparison.confirmed_close.win_rate_pct}%)</td>
-                        <td style={{ padding: '8px 14px', color: '#ffb300' }}>{backtestProofData.quant_comparison.confirmed_close.be_protected}</td>
-                        <td style={{ padding: '8px 14px', color: '#f23645' }}>{backtestProofData.quant_comparison.confirmed_close.losses}</td>
-                        <td style={{ padding: '8px 14px', fontWeight: 600 }}>{backtestProofData.quant_comparison.confirmed_close.protected_win_rate_pct}%</td>
-                        <td style={{ padding: '8px 14px', color: '#f23645' }}>{backtestProofData.quant_comparison.confirmed_close.net_realized_r} R</td>
-                        <td style={{ padding: '8px 14px' }}>{backtestProofData.quant_comparison.confirmed_close.profit_factor}</td>
-                      </tr>
-                      <tr style={{ borderBottom: '1px solid #2a2e39' }}>
-                        <td style={{ padding: '8px 14px', fontWeight: 600, color: '#b2b5be' }}>
-                          🟡 Zone Touch Market Entry
-                        </td>
-                        <td style={{ padding: '8px 14px' }}>{backtestProofData.quant_comparison.zone_touch.trades}</td>
-                        <td style={{ padding: '8px 14px', color: '#089981' }}>{backtestProofData.quant_comparison.zone_touch.clean_wins} ({backtestProofData.quant_comparison.zone_touch.win_rate_pct}%)</td>
-                        <td style={{ padding: '8px 14px', color: '#ffb300' }}>{backtestProofData.quant_comparison.zone_touch.be_protected}</td>
-                        <td style={{ padding: '8px 14px', color: '#f23645' }}>{backtestProofData.quant_comparison.zone_touch.losses}</td>
-                        <td style={{ padding: '8px 14px', fontWeight: 600 }}>{backtestProofData.quant_comparison.zone_touch.protected_win_rate_pct}%</td>
-                        <td style={{ padding: '8px 14px', color: '#089981' }}>+{backtestProofData.quant_comparison.zone_touch.net_realized_r} R</td>
-                        <td style={{ padding: '8px 14px' }}>{backtestProofData.quant_comparison.zone_touch.profit_factor}</td>
-                      </tr>
+                      {Object.entries(backtestProofData.strategy_comparison || {
+                        limit_at_shelf: backtestProofData.quant_comparison.limit_at_shelf,
+                        confirmed_close: backtestProofData.quant_comparison.confirmed_close,
+                        zone_touch: backtestProofData.quant_comparison.zone_touch,
+                      }).map(([key, row]: [string, any]) => (
+                        <tr key={key} style={{ borderBottom: '1px solid #2a2e39', background: key === 'limit_at_shelf' ? 'rgba(0, 188, 212, 0.08)' : 'transparent' }}>
+                          <td style={{ padding: '8px 14px', fontWeight: 700, color: key === 'limit_at_shelf' ? '#00bcd4' : '#fff', fontFamily: 'var(--tv-font-sans)' }}>
+                            {row.name}
+                          </td>
+                          <td style={{ padding: '8px 14px' }}>{row.trades?.toLocaleString()}</td>
+                          <td style={{ padding: '8px 14px', color: '#089981' }}>{row.clean_wins?.toLocaleString()} ({row.win_rate_pct}%)</td>
+                          <td style={{ padding: '8px 14px', color: '#ffb300' }}>{row.be_protected?.toLocaleString()}</td>
+                          <td style={{ padding: '8px 14px', color: '#f23645' }}>{row.losses?.toLocaleString()}</td>
+                          <td style={{ padding: '8px 14px', fontWeight: 700, color: '#00bcd4' }}>{row.protected_win_rate_pct}%</td>
+                          <td style={{ padding: '8px 14px', fontWeight: 800, color: row.net_realized_r >= 0 ? '#089981' : '#f23645' }}>
+                            {row.net_realized_r >= 0 ? '+' : ''}{row.net_realized_r} R
+                          </td>
+                          <td style={{ padding: '8px 14px', fontWeight: 800, color: '#ffb300' }}>{row.profit_factor}</td>
+                        </tr>
+                      ))}
                     </tbody>
                   </table>
                 </div>
@@ -3871,17 +4376,18 @@ export default function App() {
 
               {/* 11-Symbol Breakdown Table */}
               <div style={{ border: '1px solid #2a2e39', borderRadius: '6px', overflow: 'hidden' }}>
-                <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px', textAlign: 'left' }}>
+                <table className="tabular-nums" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px', textAlign: 'left' }}>
                   <thead>
                     <tr style={{ background: '#131722', color: 'var(--tv-text-secondary)', height: '34px', borderBottom: '1px solid #2a2e39' }}>
                       <th style={{ padding: '6px 14px' }}>SYMBOL</th>
-                      <th style={{ padding: '6px 14px' }}>COMPLETED TRADES</th>
-                      <th style={{ padding: '6px 14px' }}>CLEAN WINS</th>
-                      <th style={{ padding: '6px 14px' }}>Q93 BE PROTECTED</th>
-                      <th style={{ padding: '6px 14px' }}>FULL LOSSES</th>
-                      <th style={{ padding: '6px 14px' }}>PROTECTED WR %</th>
-                      <th style={{ padding: '6px 14px' }}>PROFIT FACTOR</th>
-                      <th style={{ padding: '6px 14px' }}>NET RETURN (R)</th>
+                      {backtestProofData.source === 'year1_tick_replay' && <th style={{ padding: '6px 14px' }}>YEAR-1 WINDOW</th>}
+                      <th style={{ padding: '6px 14px' }}>TRADES</th>
+                      <th style={{ padding: '6px 14px' }}>WINS</th>
+                      <th style={{ padding: '6px 14px' }}>Q93 BE</th>
+                      <th style={{ padding: '6px 14px' }}>LOSSES</th>
+                      <th style={{ padding: '6px 14px' }}>PROT WR %</th>
+                      <th style={{ padding: '6px 14px' }}>PF</th>
+                      <th style={{ padding: '6px 14px' }}>NET RETURN</th>
                       <th style={{ padding: '6px 14px' }}>AVG R:R</th>
                     </tr>
                   </thead>
@@ -3889,18 +4395,21 @@ export default function App() {
                     {backtestProofData.symbols && backtestProofData.symbols.map((sym: any) => (
                       <tr key={sym.symbol} style={{ borderBottom: '1px solid #1e222d', height: '36px' }}>
                         <td style={{ padding: '6px 14px', fontWeight: 700, color: '#fff' }}>{sym.symbol}</td>
+                        {backtestProofData.source === 'year1_tick_replay' && (
+                          <td style={{ padding: '6px 14px', fontFamily: 'monospace', fontSize: '11px', color: 'var(--tv-text-secondary)' }}>{sym.window}</td>
+                        )}
                         <td style={{ padding: '6px 14px', fontFamily: 'monospace' }}>{sym.trades.toLocaleString()}</td>
                         <td style={{ padding: '6px 14px', fontFamily: 'monospace', color: '#089981' }}>{sym.wins}</td>
                         <td style={{ padding: '6px 14px', fontFamily: 'monospace', color: '#ffb300' }}>{sym.be}</td>
                         <td style={{ padding: '6px 14px', fontFamily: 'monospace', color: '#f23645' }}>{sym.losses}</td>
-                        <td style={{ padding: '6px 14px', fontWeight: 700, color: sym.prot_wr >= 70 ? '#089981' : '#ff9800' }}>
+                        <td style={{ padding: '6px 14px', fontWeight: 700, color: sym.prot_wr >= 44 ? '#089981' : '#ff9800' }}>
                           {sym.prot_wr}%
                         </td>
-                        <td style={{ padding: '6px 14px', fontWeight: 700, color: '#ffb300', fontFamily: 'monospace' }}>
+                        <td style={{ padding: '6px 14px', fontWeight: 700, color: sym.pf >= 1.0 ? '#ffb300' : '#f23645', fontFamily: 'monospace' }}>
                           {sym.pf}
                         </td>
-                        <td style={{ padding: '6px 14px', fontWeight: 700, color: '#089981', fontFamily: 'monospace' }}>
-                          +{sym.net_r} R
+                        <td style={{ padding: '6px 14px', fontWeight: 700, color: sym.net_r >= 0 ? '#089981' : '#f23645', fontFamily: 'monospace' }}>
+                          {sym.net_r >= 0 ? '+' : ''}{sym.net_r} R
                         </td>
                         <td style={{ padding: '6px 14px', fontFamily: 'monospace' }}>
                           1 : {sym.avg_rr}
@@ -4140,9 +4649,11 @@ export default function App() {
       {pyramidTarget && (
         <PyramidModal
           position={pyramidTarget}
+          isReplay={isReplayMode}
           onClose={() => setPyramidTarget(null)}
           onSuccess={(_ticket) => {
-            fetchMt5();
+            if (isReplayMode) fetchReplayBrokerState();
+            else fetchMt5();
           }}
         />
       )}
@@ -4331,12 +4842,45 @@ export default function App() {
       {/* Edit Order (SL/TP & Trigger) Modal */}
       <EditOrderModal
         isOpen={editModalOpen}
+        isReplay={isReplayMode}
         onClose={() => {
           setEditModalOpen(false);
           setEditTarget(null);
         }}
         target={editTarget}
-        onSuccess={() => fetchMt5(true)}
+        onSuccess={() => {
+          if (isReplayMode) fetchReplayBrokerState();
+          else fetchMt5(true);
+        }}
+      />
+
+      {/* Verified MT5 Tick Data & Accuracy Audit Modal */}
+      <TickDataModal
+        isOpen={tickDataModalOpen}
+        onClose={() => setTickDataModalOpen(false)}
+        onStartReplay={(sid) => handleEnterReplay(sid)}
+        onCatalogUpdated={setTickCatalog}
+      />
+
+      {/* Live Replay Engine vs MT5 & Raw-Tick Crosscheck Modal */}
+      <ReplayCrosscheckModal
+        isOpen={crosscheckModalOpen}
+        symbol={symbol}
+        timeframe={timeframe}
+        cursorMsc={replayCursorMsc}
+        onClose={() => setCrosscheckModalOpen(false)}
+      />
+
+      {/* Chart Theme & Appearance Studio */}
+      <ThemePickerModal
+        isOpen={themeModalOpen}
+        theme={chartTheme}
+        showVolume={showVolume}
+        showMarketStructure={showMarketStructure}
+        onChangeTheme={setChartTheme}
+        onToggleVolume={() => setShowVolume(prev => !prev)}
+        onToggleMarketStructure={() => setShowMarketStructure(prev => !prev)}
+        onClose={() => setThemeModalOpen(false)}
       />
 
       {/* Floating Alert Toasts (Top Right Overlay) */}
@@ -4353,26 +4897,26 @@ export default function App() {
         {alertToasts.map(toast => (
           <div key={toast.id} style={{
             pointerEvents: 'auto',
-            backgroundColor: toast.type === 'success' ? '#132a22' : '#1e222d',
-            border: `1px solid ${toast.type === 'success' ? '#089981' : 'var(--tv-accent)'}`,
-            boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
+            backgroundColor: 'var(--tv-bg-secondary)',
+            border: `1px solid ${toast.type === 'success' ? 'var(--tv-up)' : 'var(--tv-accent)'}`,
+            boxShadow: 'var(--tv-shadow-md)',
             borderRadius: '6px',
             padding: '8px 12px',
             minWidth: '260px',
             maxWidth: '340px'
           }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <span style={{ fontWeight: 700, fontSize: '12px', color: toast.type === 'success' ? '#089981' : '#fff' }}>
+              <span style={{ fontWeight: 700, fontSize: '12px', color: toast.type === 'success' ? 'var(--tv-up)' : 'var(--tv-text-primary)' }}>
                 {toast.title}
               </span>
               <span
                 onClick={() => setAlertToasts(prev => prev.filter(t => t.id !== toast.id))}
-                style={{ cursor: 'pointer', color: '#787b86', fontSize: '12px', marginLeft: '8px' }}
+                style={{ cursor: 'pointer', color: 'var(--tv-text-secondary)', fontSize: '12px', marginLeft: '8px' }}
               >
                 ✕
               </span>
             </div>
-            <div style={{ fontSize: '11px', color: '#d1d4dc', marginTop: '3px' }}>
+            <div style={{ fontSize: '11px', color: 'var(--tv-text-secondary)', marginTop: '3px' }}>
               {toast.message}
             </div>
           </div>

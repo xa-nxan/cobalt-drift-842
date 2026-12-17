@@ -3,6 +3,7 @@ import { X, Check, Loader2 } from 'lucide-react';
 
 interface EditOrderModalProps {
   isOpen: boolean;
+  isReplay?: boolean;
   onClose: () => void;
   target: {
     kind: 'position' | 'pending';
@@ -19,6 +20,7 @@ interface EditOrderModalProps {
 
 export default function EditOrderModal({
   isOpen,
+  isReplay = false,
   onClose,
   target,
   onSuccess
@@ -43,7 +45,9 @@ export default function EditOrderModal({
 
     try {
       if (isPosition) {
-        const res = await fetch('http://127.0.0.1:8000/position/modify', {
+        const res = await fetch(
+          isReplay ? 'http://127.0.0.1:8002/api/replay/broker/position/modify' : 'http://127.0.0.1:8002/position/modify',
+          {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -60,7 +64,9 @@ export default function EditOrderModal({
           setError(data.detail || 'Failed to modify position SL/TP.');
         }
       } else {
-        const res = await fetch('http://127.0.0.1:8000/order/modify', {
+        const res = await fetch(
+          isReplay ? 'http://127.0.0.1:8002/api/replay/broker/order/modify' : 'http://127.0.0.1:8002/order/modify',
+          {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

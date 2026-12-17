@@ -17,7 +17,10 @@ from app.mt5_worker import mt5_worker
 from app.market_hub import market_hub
 from app.weltrade_bridge import weltrade_bridge
 from app.live_cache import fast_cache
-from app.scanner_engine import scan_11_universe, get_backtest_audit_proof
+from app.scanner_engine import scan_11_universe, scan_11_universe_replay, get_backtest_audit_proof
+from app.replay_routes import replay_router
+from app.tick_store import tick_store
+from app.year1_backtester import get_cached_year1_backtest, run_year1_backtest
 
 
 @asynccontextmanager
@@ -37,6 +40,12 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.include_router(replay_router)
+
+
+@app.get("/health")
+async def health_check():
+    return {"status": "ok", "mt5_connected": mt5_worker.connected}
 
 TF_MAP = {
     'M1': mt5.TIMEFRAME_M1,
@@ -135,6 +144,11 @@ async def get_all_symbols():
 
 @app.get("/account")
 async def get_account():
+    if mt5_worker.yield_to_downloader:
+        cached = fast_cache.get_account(max_age_sec=86400.0)
+        if cached:
+            return cached
+        return {"balance": 0, "equity": 0, "margin": 0, "margin_free": 0, "profit": 0, "terminal_connected": True}
     cached = fast_cache.get_account(max_age_sec=1.0)
     if cached:
         return cached
@@ -223,6 +237,9 @@ async def switch_account(req: AccountSwitchRequest):
 
 @app.get("/positions")
 async def get_positions():
+    if mt5_worker.yield_to_downloader:
+        cached = fast_cache.get_positions(max_age_sec=86400.0)
+        return cached if cached is not None else []
     cached = fast_cache.get_positions(max_age_sec=0.6)
     if cached is not None:
         return cached
@@ -249,6 +266,9 @@ async def get_positions():
 
 @app.get("/history")
 async def get_history():
+    if mt5_worker.yield_to_downloader:
+        cached = fast_cache.get_history(max_age_sec=86400.0)
+        return cached if cached is not None else []
     cached = fast_cache.get_history(max_age_sec=10.0)
     if cached is not None:
         return cached
@@ -285,6 +305,9 @@ _NEXT_VIRTUAL_TICKET = 900000
 
 @app.get("/orders")
 async def get_orders():
+    if mt5_worker.yield_to_downloader:
+        cached = fast_cache.get_orders(max_age_sec=86400.0)
+        return cached if cached is not None else []
     orders = await mt5_worker.execute_async('orders_get')
     res = []
 
@@ -326,6 +349,7 @@ async def get_orders():
                 "time_setup": o.time_setup,
                 "comment": o.comment
             })
+    fast_cache.set_orders(res)
     return res
 
 
@@ -1289,7 +1313,7 @@ async def _auto_position_guardian_loop():
     """
     while True:
         await asyncio.sleep(2.0)
-        if not AUTO_GUARDIAN_ENABLED:
+        if not AUTO_GUARDIAN_ENABLED or mt5_worker.yield_to_downloader:
             continue
         try:
             positions = await mt5_worker.execute_async('positions_get')
@@ -1552,6 +1576,13 @@ async def get_bars(symbol: str = "Volatility_75_Index", timeframe: str = "M15", 
     if cached_df is not None and len(cached_df) >= limit:
         return cached_df.iloc[-limit:].to_dict(orient='records')
 
+    if mt5_worker.yield_to_downloader:
+        if tick_store.has_data(symbol):
+            return await asyncio.to_thread(tick_store.get_all_bars_preview, symbol, timeframe, limit)
+        if cached_df is not None:
+            return cached_df.iloc[-limit:].to_dict(orient='records')
+        return []
+
     await mt5_worker.execute_async('symbol_select', raw_sym, True)
     rates = await mt5_worker.execute_async('copy_rates_from_pos', raw_sym, mt5_tf, 0, limit)
 
@@ -1572,6 +1603,8 @@ async def verify_candles_with_mt5(symbol: str = "FX_Vol_20", timeframe: str = "M
     Fetches the latest `count` bars directly from the live MT5 terminal (bypassing all caches)
     so the frontend can verify 100% OHLCV & timestamp parity with MT5.
     """
+    if mt5_worker.yield_to_downloader:
+        return {"status": "paused_for_download", "symbol": symbol, "timeframe": timeframe, "bars": []}
     mt5_tf = TF_MAP.get(timeframe, mt5.TIMEFRAME_M15)
     raw_sym = symbol.replace('_', ' ')
     await mt5_worker.execute_async('symbol_select', raw_sym, True)
@@ -1633,20 +1666,39 @@ async def websocket_endpoint(websocket: WebSocket):
 
 @app.get("/scanner/signals")
 @app.get("/scanner/live")
-async def get_scanner_signals(force_refresh: bool = False):
+async def get_scanner_signals(force_refresh: bool = False, cursor_msc: Optional[int] = None):
     """
-    Returns real-time 100-Question Rule-Based setups and trade suggestions
-    for the exact 11 requested synthetics:
-    FX Vol 20, 40, 60; SFX Vol 20, 40, 60; FlipX 1, 2, 3, 4, 5.
+    Returns 100-Question Rule-Based setups and trade suggestions across the 11 synthetics.
+    When `cursor_msc` is supplied, evaluates strictly against local Parquet tick history
+    <= cursor_msc with zero lookahead (Replay Mode).
     """
+    if cursor_msc is not None and cursor_msc > 0:
+        signals = await scan_11_universe_replay(cursor_msc)
+        return {"status": "ok", "mode": "replay", "cursor_msc": cursor_msc, "count": len(signals), "signals": signals}
+
+    if mt5_worker.yield_to_downloader:
+        from app.scanner_engine import _scanner_cache
+        sigs = _scanner_cache.get("data", [])
+        return {"status": "ok", "count": len(sigs), "signals": sigs, "paused_for_download": True}
     signals = await scan_11_universe(force_refresh=force_refresh)
-    return {"status": "ok", "count": len(signals), "signals": signals}
+    return {"status": "ok", "mode": "live", "count": len(signals), "signals": signals}
 
 
 @app.get("/scanner/backtest_proof")
-async def get_scanner_backtest_proof():
+async def get_scanner_backtest_proof(source: str = "auto"):
     """
-    Returns verified 6-month, 16,180-trade backtest audit metrics across the 11 synthetics.
+    Returns the Year-1 zero-lookahead exact-tick backtest audit across the 11 synthetics
+    (or static baseline if Year-1 run hasn't been cached yet).
     """
+    if source != "static":
+        cached_y1 = get_cached_year1_backtest()
+        if cached_y1 is not None:
+            return cached_y1
     return get_backtest_audit_proof()
+
+
+@app.post("/api/scanner/year1_backtest")
+async def trigger_year1_backtest(days: int = 365):
+    """Runs the 2-stage zero-lookahead Year-1 tick-verified backtest across all 11 symbols."""
+    return await asyncio.to_thread(run_year1_backtest, tick_store, days)
 

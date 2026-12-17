@@ -16,11 +16,12 @@ export interface MT5Position {
 
 interface PyramidModalProps {
   position: MT5Position;
+  isReplay?: boolean;
   onClose: () => void;
   onSuccess: (ticket: number, comment?: string) => void;
 }
 
-export default function PyramidModal({ position, onClose, onSuccess }: PyramidModalProps) {
+export default function PyramidModal({ position, isReplay = false, onClose, onSuccess }: PyramidModalProps) {
   const isBuy = position.type.toLowerCase() === 'buy';
   const [orderType, setOrderType] = useState<'market' | 'stop' | 'limit'>('stop');
   const [volume, setVolume] = useState('0.01');
@@ -84,7 +85,10 @@ export default function PyramidModal({ position, onClose, onSuccess }: PyramidMo
     };
 
     try {
-      const res = await fetch('http://127.0.0.1:8000/order', {
+      const endpoint = isReplay
+        ? 'http://127.0.0.1:8002/api/replay/broker/order'
+        : 'http://127.0.0.1:8002/order';
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)

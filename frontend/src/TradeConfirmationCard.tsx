@@ -17,6 +17,7 @@ interface TradeConfirmationCardProps {
   timeframe?: string;
   initialVolume?: string;
   positions?: any[];
+  isReplay?: boolean;
   onUpdateSl: (newSl: number) => void;
   onUpdateTp: (newTp: number) => void;
   onUpdateEntry: (newEntry: number) => void;
@@ -33,6 +34,7 @@ export default function TradeConfirmationCard({
   timeframe = 'M30',
   initialVolume = '0.01',
   positions,
+  isReplay = false,
   onUpdateSl,
   onUpdateTp,
   onUpdateEntry,
@@ -78,7 +80,10 @@ export default function TradeConfirmationCard({
     let active = true;
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch('http://127.0.0.1:8000/order/calc_lot_by_risk', {
+        const endpoint = isReplay
+          ? 'http://127.0.0.1:8002/api/replay/broker/calc_lot_by_risk'
+          : 'http://127.0.0.1:8002/order/calc_lot_by_risk';
+        const res = await fetch(endpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -100,7 +105,7 @@ export default function TradeConfirmationCard({
       }
     }, 200);
     return () => { active = false; clearTimeout(timer); };
-  }, [riskMode, targetRiskUsd, targetRiskPct, position.entry, position.sl, symbol, isLong]);
+  }, [riskMode, targetRiskUsd, targetRiskPct, position.entry, position.sl, symbol, isLong, isReplay]);
 
   const orderLabel =
     orderType === 'stop' ? (isLong ? 'BUY STOP' : 'SELL STOP')
@@ -119,7 +124,10 @@ export default function TradeConfirmationCard({
     let active = true;
     const timer = setTimeout(async () => {
       try {
-        const res = await fetch('http://127.0.0.1:8000/order/calc_risk', {
+        const riskEndpoint = isReplay
+          ? 'http://127.0.0.1:8002/api/replay/broker/calc_risk'
+          : 'http://127.0.0.1:8002/order/calc_risk';
+        const res = await fetch(riskEndpoint, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -139,7 +147,7 @@ export default function TradeConfirmationCard({
       }
     }, 250);
     return () => { active = false; clearTimeout(timer); };
-  }, [position.entry, position.sl, position.tp, volume, symbol, isLong]);
+  }, [position.entry, position.sl, position.tp, volume, symbol, isLong, isReplay]);
 
   // One plain-English problem, if any
   let problem: string | null = null;
@@ -159,7 +167,10 @@ export default function TradeConfirmationCard({
     setSubmitting(true);
     setResult(null);
     try {
-      const res = await fetch('http://127.0.0.1:8000/order', {
+      const orderEndpoint = isReplay
+        ? 'http://127.0.0.1:8002/api/replay/broker/order'
+        : 'http://127.0.0.1:8002/order';
+      const res = await fetch(orderEndpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -250,7 +261,14 @@ export default function TradeConfirmationCard({
     }}>
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <span style={{ fontWeight: 700, color: sideColor }}>{isLong ? 'BUY' : 'SELL'} · <span style={{ color: '#fff' }}>{symClean}</span></span>
+        <span style={{ fontWeight: 700, color: sideColor, display: 'flex', alignItems: 'center', gap: 5 }}>
+          <span>{isLong ? 'BUY' : 'SELL'} · <span style={{ color: '#fff' }}>{symClean}</span></span>
+          {isReplay && (
+            <span style={{ fontSize: 9, background: 'rgba(255,152,0,0.2)', color: '#ffb300', border: '1px solid rgba(255,152,0,0.4)', borderRadius: 3, padding: '1px 4px' }}>
+              REPLAY
+            </span>
+          )}
+        </span>
         <div style={{ display: 'flex', gap: 4 }}>
           <button onClick={() => setMinimized(true)} style={iconBtn} title="Minimize"><Minimize2 size={14} /></button>
           <button onClick={onClose} style={iconBtn} title="Close"><X size={14} /></button>

@@ -14,6 +14,7 @@ Encodes Strict Rules from 100 Questions & 3 Masterclass Lessons:
 - Actionable gating: Only 'CONFIRMED SIGNAL' generates an executable trade plan.
 """
 
+import asyncio
 import time
 from typing import Dict, Any, List, Optional
 import numpy as np
@@ -27,6 +28,14 @@ except ImportError:
         from webapp.backend.app.mt5_worker import mt5_worker
     except ImportError:
         mt5_worker = None
+
+try:
+    from app.tick_store import tick_store
+except ImportError:
+    try:
+        from webapp.backend.app.tick_store import tick_store
+    except ImportError:
+        tick_store = None
 
 # Exact 11 Requested Synthetics
 REQUESTED_UNIVERSE = [
@@ -112,16 +121,399 @@ _scanner_cache = {
     'data': []
 }
 
+def evaluate_symbol_setup(
+    item: Dict[str, Any],
+    df_m15: pd.DataFrame,
+    df_h1: Optional[pd.DataFrame],
+    digits: int,
+    spread: float,
+    curr_price: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Pure, causal 100-Question MTF setup evaluator shared identically across:
+    1. Live MT5 Scanner
+    2. Interactive Replay Cursor Scanner (strictly <= cursor_msc)
+    3. Year-1 Zero-Lookahead Tick Backtester
+
+    Assumes df_m15[-1] is the forming/trigger bar and df_m15[-2] is the latest CLOSED M15 bar.
+    Assumes df_h1[-1] is the forming/current H1 bar built strictly up to cursor time (no future H1 close).
+    """
+    if df_m15 is None or len(df_m15) < 30:
+        return None
+
+    raw = item['raw']
+    sym = item['symbol']
+    pt_val = item['point_val']
+
+    if curr_price is None:
+        curr_price = round(float(df_m15['close'].iloc[-1]), digits)
+    else:
+        curr_price = round(float(curr_price), digits)
+
+    # M15 OHLC arrays and ATR(14) computed early so H1 slope filter shares identical ATR scale
+    h15 = df_m15['high'].values
+    l15 = df_m15['low'].values
+    c15 = df_m15['close'].values
+    o15 = df_m15['open'].values
+
+    tr = np.maximum(h15[1:] - l15[1:], np.maximum(np.abs(h15[1:] - c15[:-1]), np.abs(l15[1:] - c15[:-1])))
+    atr = float(np.mean(tr[-14:])) if len(tr) >= 14 else float(h15[-1] - l15[-1])
+    atr = max(atr, spread * 2.0, 1e-6)
+
+    # -------------------------------------------------------------
+    # RULE 1: STRICT H1 TREND ALIGNMENT + DUAL-HORIZON EMA SLOPE (Q4/Q14/Q62)
+    # -------------------------------------------------------------
+    h1_bull = False
+    h1_bear = False
+    h1_trend_label = "CHOPPY"
+    h1_slope_atr = 0.0
+    h1_slope6_atr = 0.0
+    if df_h1 is not None and len(df_h1) >= 7:
+        ema20_h1 = df_h1['close'].ewm(span=20, adjust=False).mean()
+        h1_close = float(df_h1['close'].iloc[-1])
+        h1_ema_val = float(ema20_h1.iloc[-1])
+        h1_ema_prev3 = float(ema20_h1.iloc[-4])
+        h1_ema_prev6 = float(ema20_h1.iloc[-7])
+        raw_slope3_atr = (h1_ema_val - h1_ema_prev3) / atr
+        raw_slope6_atr = (h1_ema_val - h1_ema_prev6) / atr
+
+        h1_prev = df_h1.iloc[-2]
+        h1_prev2 = df_h1.iloc[-3]
+        is_h1_bear_engulf = bool((h1_prev['close'] < h1_prev['open']) and (h1_prev['close'] < h1_prev2['low']))
+        is_h1_bull_engulf = bool((h1_prev['close'] > h1_prev['open']) and (h1_prev['close'] > h1_prev2['high']))
+
+        if (h1_close > h1_ema_val) and not is_h1_bear_engulf:
+            if raw_slope3_atr > 0.35 and raw_slope6_atr > 0.25:
+                h1_bull = True
+                h1_slope_atr = raw_slope3_atr
+                h1_slope6_atr = raw_slope6_atr
+                h1_trend_label = "BULLISH"
+            else:
+                h1_trend_label = "FLAT_SLOPE"
+        elif (h1_close < h1_ema_val) and not is_h1_bull_engulf:
+            if (-raw_slope3_atr) > 0.35 and (-raw_slope6_atr) > 0.25:
+                h1_bear = True
+                h1_slope_atr = -raw_slope3_atr
+                h1_slope6_atr = -raw_slope6_atr
+                h1_trend_label = "BEARISH"
+            else:
+                h1_trend_label = "FLAT_SLOPE"
+        else:
+            h1_trend_label = "REVERSAL_LIQUIDATION" if is_h1_bear_engulf else ("BULL_EXPANSION" if is_h1_bull_engulf else "CHOPPY")
+
+    # -------------------------------------------------------------
+    # RULE 2: STRICT M15 TREND ALIGNMENT ON CLOSED CANDLE
+    # -------------------------------------------------------------
+    m15_ema20 = df_m15['close'].ewm(span=20, adjust=False).mean()
+    m15_closed_c = float(df_m15['close'].iloc[-2])
+    m15_closed_ema = float(m15_ema20.iloc[-2])
+    m15_bull = m15_closed_c > m15_closed_ema
+    m15_bear = m15_closed_c < m15_closed_ema
+
+    # Detect M15 5-bar Fractal Swings strictly on closed bars (lag = 2 bars)
+    pivots_high = []
+    pivots_low = []
+    n = len(df_m15)
+    for j in range(2, n - 3):
+        if h15[j] > h15[j-1] and h15[j] > h15[j-2] and h15[j] > h15[j+1] and h15[j] > h15[j+2]:
+            pivots_high.append({'idx': j, 'price': round(float(h15[j]), digits)})
+        if l15[j] < l15[j-1] and l15[j] < l15[j-2] and l15[j] < l15[j+1] and l15[j] < l15[j+2]:
+            pivots_low.append({'idx': j, 'price': round(float(l15[j]), digits)})
+
+    signal_item = None
+
+    # Pullback momentum metrics on closed M15 (iloc[-2])
+    prev_c = c15[-2]
+    prev_o = o15[-2]
+    prev_h = h15[-2]
+    prev_l = l15[-2]
+    prev_rng = max(1e-4, prev_h - prev_l)
+    upper_wick = (prev_h - max(prev_o, prev_c)) / prev_rng
+    lower_wick = (min(prev_o, prev_c) - prev_l) / prev_rng
+
+    # Falling knife / heavy momentum check (Q28)
+    is_heavy_red = (prev_c < prev_o) and ((prev_o - prev_c) > 0.60 * atr)
+    three_consec_red = sum([1 for k in range(-4, -1) if c15[k] < o15[k]]) >= 3
+    is_falling_knife = bool(is_heavy_red or three_consec_red)
+
+    is_heavy_green = (prev_c > prev_o) and ((prev_c - prev_o) > 0.60 * atr)
+    three_consec_green = sum([1 for k in range(-4, -1) if c15[k] > o15[k]]) >= 3
+    is_rising_knife = bool(is_heavy_green or three_consec_green)
+
+    # -------------------------------------------------------------
+    # 1. EVALUATE SHORT: STRICT DOWNTREND CONFLUENCE (Q4, Q14, Q8, Q70, Q79)
+    # -------------------------------------------------------------
+    if h1_bear and m15_bear and pivots_low:
+        latest_shelf = pivots_low[-1]
+        shelf_price = latest_shelf['price']
+        shelf_idx = latest_shelf['idx']
+
+        break_indices = [k for k in range(shelf_idx + 1, n - 1) if c15[k] < shelf_price - 0.10 * atr]
+        if break_indices:
+            first_break_idx = break_indices[0]
+            invalidated = any(c15[k] > shelf_price + 0.20 * atr for k in range(first_break_idx, n - 1))
+            if not invalidated:
+                at_zone = (curr_price >= shelf_price - 0.40 * atr) and (curr_price <= shelf_price + 0.35 * atr)
+                approaching = (curr_price < shelf_price - 0.40 * atr) and (curr_price >= shelf_price - 1.25 * atr)
+
+                tested_shelf = prev_h >= shelf_price - 0.35 * atr
+                closed_under = prev_c <= shelf_price + 0.10 * atr
+                wick_rejection = upper_wick >= 0.20
+                bearish_close = prev_c <= prev_o + 0.20 * prev_rng
+
+                base_window = h15[max(0, shelf_idx - 5):first_break_idx + 1]
+                swing_base_high = float(np.max(base_window)) if len(base_window) > 0 else shelf_price + 0.85 * atr
+                min_safe_buffer = max(0.85 * atr, spread * 3.0)
+
+                if tested_shelf and closed_under and wick_rejection and bearish_close:
+                    # Rejection validated on M15: still place passive Limit @ Shelf inside retest band
+                    conf_raw_sl = round(max(prev_h + 0.20 * atr, shelf_price + 0.65 * atr), digits)
+                    in_retest_band = (curr_price <= shelf_price + 0.35 * atr) and (curr_price >= shelf_price - 1.25 * atr)
+                    is_confirmed = False
+                    entry_p = shelf_price
+                    rd_conf = max(abs(conf_raw_sl - curr_price), min_safe_buffer)
+                    sl_price = round(shelf_price + rd_conf, digits) if in_retest_band else round(max(shelf_price + min_safe_buffer, swing_base_high + spread + 0.20 * atr), digits)
+                    allow_limit_override = in_retest_band
+                else:
+                    is_confirmed = False
+                    entry_p = shelf_price
+                    sl_price = round(max(shelf_price + min_safe_buffer, swing_base_high + spread + 0.20 * atr), digits)
+                    allow_limit_override = False
+
+                if curr_price < sl_price:
+                    risk_dist = round(abs(sl_price - entry_p), digits)
+                    obs_1 = round(float(np.min(l15[first_break_idx:-1])), digits) if first_break_idx < n - 1 else round(float(l15[first_break_idx]), digits)
+
+                    if risk_dist > spread * 1.5:
+                        tp_dist = 3.0 * risk_dist if allow_limit_override else max(3.0 * risk_dist, abs(entry_p - obs_1))
+                        tp_price = round(entry_p - tp_dist, digits)
+                        rrr = round(tp_dist / max(1e-4, risk_dist), 1)
+
+                        allow_limit = bool(allow_limit_override or ((not is_rising_knife) and (at_zone or approaching)))
+
+                        if allow_limit and (at_zone or allow_limit_override):
+                            status_label = 'AT RETEST ZONE'
+                        elif allow_limit and approaching:
+                            status_label = 'APPROACHING'
+                        elif at_zone or approaching:
+                            status_label = 'AWAITING REJECTION CLOSE'
+                        else:
+                            status_label = 'SCANNING'
+
+                        has_valid_plan = bool(allow_limit)
+                        signal_item = {
+                            'symbol': sym,
+                            'name': raw,
+                            'category': item['category'],
+                            'direction': 'SELL',
+                            'current_price': curr_price,
+                            'shelf_level': shelf_price,
+                            'shelf_type': 'SUPPORT FLIPPED TO RESISTANCE',
+                            'actionable': has_valid_plan,
+                            'is_limit_plan': has_valid_plan,
+                            'entry': float(entry_p),
+                            'sl': float(sl_price),
+                            'tp': float(tp_price),
+                            'rrr': rrr,
+                            'risk_pts': risk_dist,
+                            'risk_usd': round(risk_dist * pt_val, 2),
+                            'reward_usd': round(tp_dist * pt_val, 2),
+                            'spread': spread,
+                            'atr': round(atr, digits),
+                            'h1_trend': h1_trend_label,
+                            'status': status_label,
+                            'obstacle_1': obs_1,
+                            'upper_wick_ratio': round(upper_wick, 2),
+                            'q_rules': [
+                                f'Q4/Q14 {h1_trend_label} Dual-Slope (3h {h1_slope_atr:.2f} / 6h {h1_slope6_atr:.2f} ATR)',
+                                f'Q8 Precision Limit @ Shelf {shelf_price:.2f} (Zero Chase)',
+                                f'Q79 Protected Structural SL @ {sl_price:.2f} (Buffer: {risk_dist:.1f} pts)',
+                                'Q93 Fast Breakeven Lock at +1.0R (+0.1R secured)'
+                            ]
+                        }
+
+    # -------------------------------------------------------------
+    # 2. EVALUATE LONG: STRICT UPTREND CONFLUENCE (Q4, Q14, Q8, Q70, Q79)
+    # -------------------------------------------------------------
+    if signal_item is None and h1_bull and m15_bull and pivots_high:
+        latest_shelf = pivots_high[-1]
+        shelf_price = latest_shelf['price']
+        shelf_idx = latest_shelf['idx']
+
+        break_indices = [k for k in range(shelf_idx + 1, n - 1) if c15[k] > shelf_price + 0.10 * atr]
+        if break_indices:
+            first_break_idx = break_indices[0]
+            invalidated = any(c15[k] < shelf_price - 0.20 * atr for k in range(first_break_idx, n - 1))
+            if not invalidated:
+                at_zone = (curr_price <= shelf_price + 0.40 * atr) and (curr_price >= shelf_price - 0.35 * atr)
+                approaching = (curr_price > shelf_price + 0.40 * atr) and (curr_price <= shelf_price + 1.25 * atr)
+
+                tested_shelf = prev_l <= shelf_price + 0.35 * atr
+                closed_above = prev_c >= shelf_price - 0.10 * atr
+                wick_rejection = lower_wick >= 0.20
+                bullish_close = prev_c >= prev_o - 0.20 * prev_rng
+
+                base_window = l15[max(0, shelf_idx - 5):first_break_idx + 1]
+                swing_base_low = float(np.min(base_window)) if len(base_window) > 0 else shelf_price - 0.85 * atr
+                min_safe_buffer = max(0.85 * atr, spread * 3.0)
+
+                if tested_shelf and closed_above and wick_rejection and bullish_close:
+                    conf_raw_entry = round(curr_price + spread, digits)
+                    conf_raw_sl = round(min(prev_l - 0.20 * atr, shelf_price - 0.65 * atr), digits)
+                    in_retest_band = (curr_price >= shelf_price - 0.35 * atr) and (curr_price <= shelf_price + 1.25 * atr)
+                    is_confirmed = False
+                    entry_p = shelf_price
+                    rd_conf = max(abs(conf_raw_entry - conf_raw_sl), min_safe_buffer)
+                    sl_price = round(shelf_price - rd_conf, digits) if in_retest_band else round(min(shelf_price - min_safe_buffer, swing_base_low - spread - 0.20 * atr), digits)
+                    allow_limit_override = in_retest_band
+                else:
+                    is_confirmed = False
+                    entry_p = shelf_price
+                    sl_price = round(min(shelf_price - min_safe_buffer, swing_base_low - spread - 0.20 * atr), digits)
+                    allow_limit_override = False
+
+                if curr_price > sl_price:
+                    risk_dist = round(abs(entry_p - sl_price), digits)
+                    obs_1 = round(float(np.max(h15[first_break_idx:-1])), digits) if first_break_idx < n - 1 else round(float(h15[first_break_idx]), digits)
+
+                    if risk_dist > spread * 1.5:
+                        tp_dist = 3.0 * risk_dist if allow_limit_override else max(3.0 * risk_dist, abs(obs_1 - entry_p))
+                        tp_price = round(entry_p + tp_dist, digits)
+                        rrr = round(tp_dist / max(1e-4, risk_dist), 1)
+
+                        allow_limit = bool(allow_limit_override or ((not is_falling_knife) and (at_zone or approaching)))
+
+                        if allow_limit and (at_zone or allow_limit_override):
+                            status_label = 'AT RETEST ZONE'
+                        elif allow_limit and approaching:
+                            status_label = 'APPROACHING'
+                        elif at_zone or approaching:
+                            status_label = 'AWAITING REJECTION CLOSE'
+                        else:
+                            status_label = 'SCANNING'
+
+                        has_valid_plan = bool(allow_limit)
+                        signal_item = {
+                            'symbol': sym,
+                            'name': raw,
+                            'category': item['category'],
+                            'direction': 'BUY',
+                            'current_price': curr_price,
+                            'shelf_level': shelf_price,
+                            'shelf_type': 'RESISTANCE FLIPPED TO SUPPORT',
+                            'actionable': has_valid_plan,
+                            'is_limit_plan': has_valid_plan,
+                            'entry': float(entry_p),
+                            'sl': float(sl_price),
+                            'tp': float(tp_price),
+                            'rrr': rrr,
+                            'risk_pts': risk_dist,
+                            'risk_usd': round(risk_dist * pt_val, 2),
+                            'reward_usd': round(tp_dist * pt_val, 2),
+                            'spread': spread,
+                            'atr': round(atr, digits),
+                            'h1_trend': h1_trend_label,
+                            'status': status_label,
+                            'obstacle_1': obs_1,
+                            'lower_wick_ratio': round(lower_wick, 2),
+                            'q_rules': [
+                                f'Q4/Q14 {h1_trend_label} Dual-Slope (3h {h1_slope_atr:.2f} / 6h {h1_slope6_atr:.2f} ATR)',
+                                f'Q8 Precision Limit @ Shelf {shelf_price:.2f} (Zero Chase)',
+                                f'Q79 Protected Structural SL @ {sl_price:.2f} (Buffer: {risk_dist:.1f} pts)',
+                                'Q93 Fast Breakeven Lock at +1.0R (+0.1R secured)'
+                            ]
+                        }
+
+    if signal_item is None:
+        bias = 'BUY' if (h1_bull and m15_bull) else ('SELL' if (h1_bear and m15_bear) else 'CHOPPY')
+        last_high = pivots_high[-1]['price'] if pivots_high else curr_price + atr
+        last_low = pivots_low[-1]['price'] if pivots_low else curr_price - atr
+
+        signal_item = {
+            'symbol': sym,
+            'name': raw,
+            'category': item['category'],
+            'direction': bias,
+            'current_price': curr_price,
+            'shelf_level': last_high if bias == 'SELL' else last_low,
+            'shelf_type': 'AWAITING STRUCTURE BREAK',
+            'actionable': False,
+            'is_limit_plan': False,
+            'entry': None,
+            'sl': None,
+            'tp': None,
+            'rrr': 0.0,
+            'risk_pts': 0.0,
+            'risk_usd': 0.0,
+            'reward_usd': 0.0,
+            'spread': spread,
+            'atr': round(atr, digits),
+            'h1_trend': h1_trend_label,
+            'status': 'SCANNING',
+            'obstacle_1': last_high if bias == 'BUY' else last_low,
+            'q_rules': [
+                f'Q4 {h1_trend_label} Macro Bias',
+                'Awaiting M15 Structural BOS'
+            ]
+        }
+
+    return signal_item
+
+
+def _sort_signals(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    prio_map = {'CONFIRMED SIGNAL': 0, 'AT RETEST ZONE': 1, 'APPROACHING': 2, 'AWAITING REJECTION CLOSE': 3, 'SCANNING': 4}
+    results.sort(key=lambda x: (prio_map.get(x['status'], 5), -x['rrr']))
+    return results
+
+
+def scan_11_universe_replay_sync(cursor_msc: int) -> List[Dict[str, Any]]:
+    """
+    Runs the 100Q Suggester strictly from Parquet tick history up to `cursor_msc`
+    with ZERO future leakage.
+    """
+    if tick_store is None:
+        return []
+
+    results: List[Dict[str, Any]] = []
+    for item in REQUESTED_UNIVERSE:
+        sym = item['symbol']
+        try:
+            if not tick_store.has_data(sym):
+                continue
+            spec = tick_store.get_symbol_info(sym) or {}
+            digits = int(spec.get('digits', 2) or 2)
+            m15_snap = tick_store.get_bars_up_to(sym, 'M15', int(cursor_msc), limit=100)
+            h1_snap = tick_store.get_bars_up_to(sym, 'H1', int(cursor_msc), limit=50)
+            m15_bars = m15_snap.get('bars') or []
+            h1_bars = h1_snap.get('bars') or []
+            if len(m15_bars) < 30:
+                continue
+
+            tk = m15_snap.get('tick') or {}
+            bid = float(tk.get('bid') or m15_bars[-1]['close'])
+            ask = float(tk.get('ask') or bid)
+            spread = round(max(0.0, ask - bid), digits)
+
+            df_m15 = pd.DataFrame(m15_bars)
+            df_h1 = pd.DataFrame(h1_bars) if len(h1_bars) >= 20 else None
+            sig = evaluate_symbol_setup(item, df_m15, df_h1, digits, spread, curr_price=bid)
+            if sig is not None:
+                results.append(sig)
+        except Exception as e:
+            print(f"Replay scan error for {sym}: {e}")
+            continue
+
+    return _sort_signals(results)
+
+
+async def scan_11_universe_replay(cursor_msc: int) -> List[Dict[str, Any]]:
+    return await asyncio.to_thread(scan_11_universe_replay_sync, int(cursor_msc))
+
+
 async def scan_11_universe(force_refresh: bool = False) -> List[Dict[str, Any]]:
     """
     Scans the 11 requested Weltrade synthetics in real time and classifies setups
     strictly per 100-Question rules and Masterclass Lessons 1-3.
-    Includes:
-    - Q4/Q14/Q62: Strict H1 + M15 Confluence with Engulfing Liquidation Detection.
-    - Q76/Q77 & Lesson 3: Failed BOS Abort (no martingale falling-knife shelf skipping).
-    - Q28/Q31: Pullback Velocity / Falling Knife Filter (disallows limit orders on heavy momentum drops).
-    - Q79 & Lesson 2: Structural Stop Loss protected behind swing origin (min 0.85 * ATR buffer).
-    - Mathematically verified R:R and Risk Distance.
     """
     now = time.time()
     if not force_refresh and (now - _scanner_cache['timestamp'] < 5.0) and len(_scanner_cache['data']) > 0:
@@ -131,8 +523,6 @@ async def scan_11_universe(force_refresh: bool = False) -> List[Dict[str, Any]]:
 
     for item in REQUESTED_UNIVERSE:
         raw = item['raw']
-        sym = item['symbol']
-        pt_val = item['point_val']
 
         try:
             if mt5_worker is not None:
@@ -150,321 +540,18 @@ async def scan_11_universe(force_refresh: bool = False) -> List[Dict[str, Any]]:
             digits = info.digits
             point = info.point
             spread = round(info.spread * point, digits)
-            bid = round(info.bid, digits)
-            ask = round(info.ask, digits)
-
             df_m15 = pd.DataFrame(m15_rates)
             df_h1 = pd.DataFrame(h1_rates) if h1_rates is not None and len(h1_rates) >= 20 else None
 
-            # Current live price (Ask for longs, Bid for shorts)
-            curr_price = round(float(df_m15['close'].iloc[-1]), digits)
-
-            # -------------------------------------------------------------
-            # RULE 1: STRICT H1 TREND ALIGNMENT (Q4/Q14/Q62 + Engulfing Filter)
-            # -------------------------------------------------------------
-            h1_bull = False
-            h1_bear = False
-            h1_trend_label = "CHOPPY"
-            if df_h1 is not None and len(df_h1) >= 5:
-                ema20_h1 = df_h1['close'].ewm(span=20, adjust=False).mean()
-                h1_close = float(df_h1['close'].iloc[-1])
-                h1_ema_val = float(ema20_h1.iloc[-1])
-
-                # Check for major HTF engulfing liquidation waves
-                h1_prev = df_h1.iloc[-2]
-                h1_prev2 = df_h1.iloc[-3]
-                is_h1_bear_engulf = bool((h1_prev['close'] < h1_prev['open']) and (h1_prev['close'] < h1_prev2['low']))
-                is_h1_bull_engulf = bool((h1_prev['close'] > h1_prev['open']) and (h1_prev['close'] > h1_prev2['high']))
-
-                if (h1_close > h1_ema_val) and not is_h1_bear_engulf:
-                    h1_bull = True
-                    h1_trend_label = "BULLISH"
-                elif (h1_close < h1_ema_val) and not is_h1_bull_engulf:
-                    h1_bear = True
-                    h1_trend_label = "BEARISH"
-                else:
-                    h1_trend_label = "REVERSAL_LIQUIDATION" if is_h1_bear_engulf else ("BULL_EXPANSION" if is_h1_bull_engulf else "CHOPPY")
-
-            # -------------------------------------------------------------
-            # RULE 2: STRICT M15 TREND ALIGNMENT ON CLOSED CANDLE
-            # -------------------------------------------------------------
-            m15_ema20 = df_m15['close'].ewm(span=20, adjust=False).mean()
-            m15_closed_c = float(df_m15['close'].iloc[-2])
-            m15_closed_ema = float(m15_ema20.iloc[-2])
-            m15_bull = m15_closed_c > m15_closed_ema
-            m15_bear = m15_closed_c < m15_closed_ema
-
-            # M15 ATR(14)
-            h15 = df_m15['high'].values
-            l15 = df_m15['low'].values
-            c15 = df_m15['close'].values
-            o15 = df_m15['open'].values
-
-            tr = np.maximum(h15[1:] - l15[1:], np.maximum(np.abs(h15[1:] - c15[:-1]), np.abs(l15[1:] - c15[:-1])))
-            atr = float(np.mean(tr[-14:])) if len(tr) >= 14 else float(h15[-1] - l15[-1])
-            atr = max(atr, spread * 2.0)
-
-            # Detect M15 5-bar Fractal Swings on closed bars
-            pivots_high = []
-            pivots_low = []
-            n = len(df_m15)
-            for j in range(2, n - 3):
-                if h15[j] > h15[j-1] and h15[j] > h15[j-2] and h15[j] > h15[j+1] and h15[j] > h15[j+2]:
-                    pivots_high.append({'idx': j, 'price': round(float(h15[j]), digits)})
-                if l15[j] < l15[j-1] and l15[j] < l15[j-2] and l15[j] < l15[j+1] and l15[j] < l15[j+2]:
-                    pivots_low.append({'idx': j, 'price': round(float(l15[j]), digits)})
-
-            signal_item = None
-
-            # Pullback momentum metrics on closed M15 (iloc[-2])
-            prev_c = c15[-2]
-            prev_o = o15[-2]
-            prev_h = h15[-2]
-            prev_l = l15[-2]
-            prev_rng = max(1e-4, prev_h - prev_l)
-            upper_wick = (prev_h - max(prev_o, prev_c)) / prev_rng
-            lower_wick = (min(prev_o, prev_c) - prev_l) / prev_rng
-
-            # Falling knife / heavy momentum check (Q28)
-            is_heavy_red = (prev_c < prev_o) and ((prev_o - prev_c) > 0.60 * atr)
-            three_consec_red = sum([1 for k in range(-4, -1) if c15[k] < o15[k]]) >= 3
-            is_falling_knife = bool(is_heavy_red or three_consec_red)
-
-            is_heavy_green = (prev_c > prev_o) and ((prev_c - prev_o) > 0.60 * atr)
-            three_consec_green = sum([1 for k in range(-4, -1) if c15[k] > o15[k]]) >= 3
-            is_rising_knife = bool(is_heavy_green or three_consec_green)
-
-            # -------------------------------------------------------------
-            # 1. EVALUATE SHORT: STRICT DOWNTREND CONFLUENCE (Q4, Q14, Q8, Q70, Q79)
-            # -------------------------------------------------------------
-            if h1_bear and m15_bear and pivots_low:
-                latest_shelf = pivots_low[-1]
-                shelf_price = latest_shelf['price']
-                shelf_idx = latest_shelf['idx']
-
-                # Must have closed cleanly below shelf
-                break_indices = [k for k in range(shelf_idx + 1, n - 1) if c15[k] < shelf_price - 0.10 * atr]
-                if break_indices:
-                    first_break_idx = break_indices[0]
-
-                    # INVALIDATION CHECK (Lesson 3 & Q70): If broken back above shelf, breakout has failed
-                    invalidated = any(c15[k] > shelf_price + 0.20 * atr for k in range(first_break_idx, n - 1))
-                    if not invalidated:
-                        at_zone = (curr_price >= shelf_price - 0.40 * atr) and (curr_price <= shelf_price + 0.35 * atr)
-                        approaching = (curr_price < shelf_price - 0.40 * atr) and (curr_price >= shelf_price - 1.25 * atr)
-
-                        # Strict confirmation criteria (Q70, Lesson 2)
-                        tested_shelf = prev_h >= shelf_price - 0.35 * atr
-                        closed_under = prev_c <= shelf_price + 0.10 * atr
-                        wick_rejection = upper_wick >= 0.20
-                        bearish_close = prev_c <= prev_o + 0.20 * prev_rng
-
-                        # Structural Stop Loss (Q79 / Lesson 2 / Protected Wick)
-                        # Must sit behind the swing high base that created the breakout leg, min 0.85 * ATR
-                        base_window = h15[max(0, shelf_idx - 5):first_break_idx + 1]
-                        swing_base_high = float(np.max(base_window)) if len(base_window) > 0 else shelf_price + 0.85 * atr
-                        min_safe_buffer = max(0.85 * atr, spread * 3.0)
-
-                        if tested_shelf and closed_under and wick_rejection and bearish_close:
-                            is_confirmed = True
-                            entry_p = curr_price
-                            sl_price = round(max(prev_h + 0.20 * atr, shelf_price + 0.65 * atr), digits)
-                        else:
-                            is_confirmed = False
-                            entry_p = shelf_price
-                            sl_price = round(max(shelf_price + min_safe_buffer, swing_base_high + spread + 0.20 * atr), digits)
-
-                        # REAL-TIME SL BREACH CHECK
-                        if curr_price < sl_price:
-                            risk_dist = round(abs(sl_price - entry_p), digits)
-                            obs_1 = round(float(np.min(l15[first_break_idx:])), digits)
-
-                            if risk_dist > spread * 1.5:
-                                tp_dist = max(3.0 * risk_dist, abs(entry_p - obs_1))
-                                tp_price = round(entry_p - tp_dist, digits)
-                                rrr = round(tp_dist / max(1e-4, risk_dist), 1)
-
-                                # If rising knife into the shelf, disallow blind limit order (force waiting for rejection)
-                                allow_limit = bool((not is_rising_knife) and (at_zone or approaching))
-
-                                if is_confirmed:
-                                    status_label = 'CONFIRMED SIGNAL'
-                                elif at_zone:
-                                    status_label = 'AT RETEST ZONE' if allow_limit else 'AWAITING REJECTION CLOSE'
-                                elif approaching:
-                                    status_label = 'APPROACHING' if allow_limit else 'AWAITING REJECTION CLOSE'
-                                else:
-                                    status_label = 'SCANNING'
-
-                                has_valid_plan = bool(is_confirmed or allow_limit)
-                                signal_item = {
-                                    'symbol': sym,
-                                    'name': raw,
-                                    'category': item['category'],
-                                    'direction': 'SELL',
-                                    'current_price': curr_price,
-                                    'shelf_level': shelf_price,
-                                    'shelf_type': 'SUPPORT FLIPPED TO RESISTANCE',
-                                    'actionable': has_valid_plan,
-                                    'is_limit_plan': bool(not is_confirmed and allow_limit),
-                                    'entry': float(entry_p),
-                                    'sl': float(sl_price),
-                                    'tp': float(tp_price),
-                                    'rrr': rrr,
-                                    'risk_pts': risk_dist,
-                                    'risk_usd': round(risk_dist * pt_val, 2),
-                                    'reward_usd': round(tp_dist * pt_val, 2),
-                                    'spread': spread,
-                                    'h1_trend': h1_trend_label,
-                                    'status': status_label,
-                                    'obstacle_1': obs_1,
-                                    'upper_wick_ratio': round(upper_wick, 2),
-                                    'q_rules': [
-                                        f'Q4/Q14 {h1_trend_label} Confluence (H1+M15 Bearish)',
-                                        f'Q8 Broken Support Shelf @ {shelf_price:.2f}',
-                                        f'Q79 Protected Structural SL @ {sl_price:.2f} (Buffer: {risk_dist:.1f} pts)',
-                                        'Q93 Fast Breakeven Lock at +1.3R'
-                                    ]
-                                }
-
-            # -------------------------------------------------------------
-            # 2. EVALUATE LONG: STRICT UPTREND CONFLUENCE (Q4, Q14, Q8, Q70, Q79)
-            # -------------------------------------------------------------
-            if signal_item is None and h1_bull and m15_bull and pivots_high:
-                latest_shelf = pivots_high[-1]
-                shelf_price = latest_shelf['price']
-                shelf_idx = latest_shelf['idx']
-
-                # Must have closed cleanly above shelf
-                break_indices = [k for k in range(shelf_idx + 1, n - 1) if c15[k] > shelf_price + 0.10 * atr]
-                if break_indices:
-                    first_break_idx = break_indices[0]
-
-                    # INVALIDATION CHECK (Lesson 3 & Q70): If broken back below shelf, breakout has failed
-                    invalidated = any(c15[k] < shelf_price - 0.20 * atr for k in range(first_break_idx, n - 1))
-                    if not invalidated:
-                        at_zone = (curr_price <= shelf_price + 0.40 * atr) and (curr_price >= shelf_price - 0.35 * atr)
-                        approaching = (curr_price > shelf_price + 0.40 * atr) and (curr_price <= shelf_price + 1.25 * atr)
-
-                        # Strict confirmation criteria (Q70, Lesson 2)
-                        tested_shelf = prev_l <= shelf_price + 0.35 * atr
-                        closed_above = prev_c >= shelf_price - 0.10 * atr
-                        wick_rejection = lower_wick >= 0.20
-                        bullish_close = prev_c >= prev_o - 0.20 * prev_rng
-
-                        # Structural Stop Loss (Q79 / Lesson 2 / Protected Wick)
-                        # Must sit behind the swing low base that created the breakout leg, min 0.85 * ATR
-                        base_window = l15[max(0, shelf_idx - 5):first_break_idx + 1]
-                        swing_base_low = float(np.min(base_window)) if len(base_window) > 0 else shelf_price - 0.85 * atr
-                        min_safe_buffer = max(0.85 * atr, spread * 3.0)
-
-                        if tested_shelf and closed_above and wick_rejection and bullish_close:
-                            is_confirmed = True
-                            entry_p = round(curr_price + spread, digits)
-                            sl_price = round(min(prev_l - 0.20 * atr, shelf_price - 0.65 * atr), digits)
-                        else:
-                            is_confirmed = False
-                            entry_p = shelf_price
-                            sl_price = round(min(shelf_price - min_safe_buffer, swing_base_low - spread - 0.20 * atr), digits)
-
-                        # REAL-TIME SL BREACH CHECK
-                        if curr_price > sl_price:
-                            risk_dist = round(abs(entry_p - sl_price), digits)
-                            obs_1 = round(float(np.max(h15[first_break_idx:])), digits)
-
-                            if risk_dist > spread * 1.5:
-                                tp_dist = max(3.0 * risk_dist, abs(obs_1 - entry_p))
-                                tp_price = round(entry_p + tp_dist, digits)
-                                rrr = round(tp_dist / max(1e-4, risk_dist), 1)
-
-                                # If falling knife into the shelf, disallow blind limit order (force waiting for rejection)
-                                allow_limit = bool((not is_falling_knife) and (at_zone or approaching))
-
-                                if is_confirmed:
-                                    status_label = 'CONFIRMED SIGNAL'
-                                elif at_zone:
-                                    status_label = 'AT RETEST ZONE' if allow_limit else 'AWAITING REJECTION CLOSE'
-                                elif approaching:
-                                    status_label = 'APPROACHING' if allow_limit else 'AWAITING REJECTION CLOSE'
-                                else:
-                                    status_label = 'SCANNING'
-
-                                has_valid_plan = bool(is_confirmed or allow_limit)
-                                signal_item = {
-                                    'symbol': sym,
-                                    'name': raw,
-                                    'category': item['category'],
-                                    'direction': 'BUY',
-                                    'current_price': curr_price,
-                                    'shelf_level': shelf_price,
-                                    'shelf_type': 'RESISTANCE FLIPPED TO SUPPORT',
-                                    'actionable': has_valid_plan,
-                                    'is_limit_plan': bool(not is_confirmed and allow_limit),
-                                    'entry': float(entry_p),
-                                    'sl': float(sl_price),
-                                    'tp': float(tp_price),
-                                    'rrr': rrr,
-                                    'risk_pts': risk_dist,
-                                    'risk_usd': round(risk_dist * pt_val, 2),
-                                    'reward_usd': round(tp_dist * pt_val, 2),
-                                    'spread': spread,
-                                    'h1_trend': h1_trend_label,
-                                    'status': status_label,
-                                    'obstacle_1': obs_1,
-                                    'lower_wick_ratio': round(lower_wick, 2),
-                                    'q_rules': [
-                                        f'Q4/Q14 {h1_trend_label} Confluence (H1+M15 Bullish)',
-                                        f'Q8 Broken Resistance Shelf @ {shelf_price:.2f}',
-                                        f'Q79 Protected Structural SL @ {sl_price:.2f} (Buffer: {risk_dist:.1f} pts)',
-                                        'Q93 Fast Breakeven Lock at +1.3R'
-                                    ]
-                                }
-
-            # -------------------------------------------------------------
-            # Fallback status if no valid shelf retest is active
-            # -------------------------------------------------------------
-            if signal_item is None:
-                bias = 'BUY' if (h1_bull and m15_bull) else ('SELL' if (h1_bear and m15_bear) else 'CHOPPY')
-                last_high = pivots_high[-1]['price'] if pivots_high else curr_price + atr
-                last_low = pivots_low[-1]['price'] if pivots_low else curr_price - atr
-
-                signal_item = {
-                    'symbol': sym,
-                    'name': raw,
-                    'category': item['category'],
-                    'direction': bias,
-                    'current_price': curr_price,
-                    'shelf_level': last_high if bias == 'SELL' else last_low,
-                    'shelf_type': 'AWAITING STRUCTURE BREAK',
-                    'actionable': False,
-                    'is_limit_plan': False,
-                    'entry': None,
-                    'sl': None,
-                    'tp': None,
-                    'rrr': 0.0,
-                    'risk_pts': 0.0,
-                    'risk_usd': 0.0,
-                    'reward_usd': 0.0,
-                    'spread': spread,
-                    'h1_trend': h1_trend_label,
-                    'status': 'SCANNING',
-                    'obstacle_1': last_high if bias == 'BUY' else last_low,
-                    'q_rules': [
-                        f'Q4 {h1_trend_label} Macro Bias',
-                        'Awaiting M15 Structural BOS'
-                    ]
-                }
-
-            results.append(signal_item)
+            signal_item = evaluate_symbol_setup(item, df_m15, df_h1, digits, spread)
+            if signal_item is not None:
+                results.append(signal_item)
 
         except Exception as e:
             print(f"Error scanning {raw}: {e}")
             continue
 
-    # Priority sorting: CONFIRMED SIGNAL first, then AT RETEST ZONE, then APPROACHING, then SCANNING
-    prio_map = {'CONFIRMED SIGNAL': 0, 'AT RETEST ZONE': 1, 'APPROACHING': 2, 'AWAITING REJECTION CLOSE': 3, 'SCANNING': 4}
-    results.sort(key=lambda x: (prio_map.get(x['status'], 5), -x['rrr']))
-
+    _sort_signals(results)
     _scanner_cache['timestamp'] = now
     _scanner_cache['data'] = results
     return results

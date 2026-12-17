@@ -46,17 +46,17 @@ export default function DrawingToolbar({
       left: '50%',
       transform: 'translateX(-50%)',
       zIndex: 30,
-      backgroundColor: '#181b27',
-      border: '1px solid #2a2e39',
+      backgroundColor: 'var(--tv-bg-secondary)',
+      border: '1px solid var(--tv-border)',
       borderRadius: '6px',
-      boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
+      boxShadow: 'var(--tv-shadow-md)',
       display: 'flex',
       alignItems: 'center',
       padding: '3px 6px',
       gap: '4px',
-      color: '#d1d4dc',
+      color: 'var(--tv-text-primary)',
       fontSize: '12px',
-      fontFamily: '-apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, sans-serif'
+      fontFamily: 'var(--tv-font-sans)'
     }}>
       
       {/* 1. Background Fill Color Picker */}
@@ -92,11 +92,11 @@ export default function DrawingToolbar({
               position: 'absolute',
               top: '36px',
               left: '0',
-              backgroundColor: '#1e222d',
-              border: '1px solid #2a2e39',
+              backgroundColor: 'var(--tv-bg-secondary)',
+              border: '1px solid var(--tv-border)',
               borderRadius: '6px',
               padding: '12px',
-              boxShadow: '0 8px 24px rgba(0,0,0,0.7)',
+              boxShadow: 'var(--tv-shadow-lg)',
               width: '230px',
               zIndex: 40
             }}>

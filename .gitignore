@@ -4,6 +4,13 @@
 backend/.weltrade_credentials.json
 backend/weltrade_profile/
 
+# Large tick & bar replay database (downloaded locally from MT5)
+data/
+*.parquet
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
 # Python
 __pycache__/
 *.py[cod]
@@ -19,6 +26,7 @@ frontend/dist-ssr/
 *.local
 
 # Logs & OS files
+logs/
 *.log
 npm-debug.log*
 .DS_Store

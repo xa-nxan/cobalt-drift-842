@@ -45,7 +45,7 @@ export default function WeltradeSafeModal({
   const checkStatus = async () => {
     try {
       setLoadingStatus(true);
-      const res = await fetch('http://127.0.0.1:8000/weltrade/status');
+      const res = await fetch('http://127.0.0.1:8002/weltrade/status');
       const data = await res.json();
       setSessionStatus(data);
       if (data.saved_email && !email) {
@@ -71,7 +71,7 @@ export default function WeltradeSafeModal({
     setSavingCreds(true);
     setCredSavedMsg(null);
     try {
-      const res = await fetch('http://127.0.0.1:8000/weltrade/save_credentials', {
+      const res = await fetch('http://127.0.0.1:8002/weltrade/save_credentials', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
@@ -98,7 +98,7 @@ export default function WeltradeSafeModal({
     // 2. Also trigger backend bridge session
     setLaunchingBrowser(true);
     try {
-      await fetch('http://127.0.0.1:8000/weltrade/open_login', { method: 'POST' });
+      await fetch('http://127.0.0.1:8002/weltrade/open_login', { method: 'POST' });
     } catch (e: any) {
       console.warn('Bridge launch note:', e.message);
     } finally {
@@ -115,7 +115,7 @@ export default function WeltradeSafeModal({
     setTransferring(true);
     setTransferResult(null);
     try {
-      const res = await fetch('http://127.0.0.1:8000/weltrade/transfer_to_safe', {
+      const res = await fetch('http://127.0.0.1:8002/weltrade/transfer_to_safe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

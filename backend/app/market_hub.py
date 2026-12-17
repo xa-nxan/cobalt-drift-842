@@ -128,6 +128,9 @@ class MarketHub:
         
         while True:
             try:
+                if mt5_worker.yield_to_downloader:
+                    await asyncio.sleep(0.5)
+                    continue
                 # 1. High-frequency tick poll for current live candle (pos 0, count 1)
                 rates = await mt5_worker.execute_async('copy_rates_from_pos', raw_sym, mt5_tf, 0, 1)
                 if rates is not None and len(rates) > 0:
@@ -209,6 +212,9 @@ class MarketHub:
         selected_symbols = set()
         while self.all_clients:
             try:
+                if mt5_worker.yield_to_downloader:
+                    await asyncio.sleep(0.75)
+                    continue
                 now = asyncio.get_event_loop().time()
                 # Ensure all symbols are selected in MT5 Market Watch (only once)
                 if len(selected_symbols) < len(WATCHLIST_SYMBOLS):

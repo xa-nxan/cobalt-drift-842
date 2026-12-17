@@ -1,9 +1,18 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { createChart, ColorType, CandlestickSeries, HistogramSeries } from 'lightweight-charts';
+import {
+  createChart,
+  ColorType,
+  CandlestickSeries,
+  HistogramSeries,
+  createSeriesMarkers,
+  createTextWatermark,
+} from 'lightweight-charts';
 import type { IChartApi, ISeriesApi } from 'lightweight-charts';
+import { Scissors } from 'lucide-react';
 import { DrawingManager } from 'lightweight-charts-drawing';
 import DrawingToolbar, { type DrawingFormatState } from './DrawingToolbar';
 import TradeConfirmationCard, { type PositionTradeState } from './TradeConfirmationCard';
+import { type ChartAppearanceTheme, DEFAULT_THEME, hexToRgba } from './chartThemes';
 
 export interface CandleAccuracy {
   status: 'verified' | 'reconciling' | 'syncing';
@@ -29,6 +38,20 @@ interface ChartProps {
   onCandleAccuracyUpdate?: (accuracy: CandleAccuracy) => void;
   isMagnetOn?: boolean;
   suggestedTrade?: { kind: 'long-position' | 'short-position'; entry: number; sl: number; tp: number; id?: string; symbol?: string; name?: string; shelf_level?: number; obstacle_1?: number; rrr?: number; risk_usd?: number; reward_usd?: number } | null;
+  isReplay?: boolean;
+  replayBars?: any[];
+  replaySnapshotSeq?: number;
+  replayTickUpdate?: { seq: number; candles: any[]; cursorMsc: number; bid: number; ask: number } | null;
+  replayCursorMsc?: number;
+  replayBidAsk?: { bid: number; ask: number };
+  replayCutArmed?: boolean;
+  onReplayCutSelect?: (timeSec: number) => void;
+  drawingsLocked?: boolean;
+  drawingsHidden?: boolean;
+  drawingsSyncVersion?: number;
+  clearDrawingsTrigger?: number;
+  chartTheme?: ChartAppearanceTheme;
+  onChartReady?: (chart: IChartApi | null) => void;
 }
 
 interface LegendData {
@@ -63,19 +86,35 @@ export default function ChartComponent({
   pendingOrders,
   onCandleAccuracyUpdate,
   isMagnetOn = false,
-  suggestedTrade
+  suggestedTrade,
+  isReplay = false,
+  replayBars,
+  replaySnapshotSeq = 0,
+  replayTickUpdate,
+  replayCursorMsc = 0,
+  replayBidAsk,
+  replayCutArmed = false,
+  onReplayCutSelect,
+  drawingsLocked = false,
+  drawingsHidden = false,
+  drawingsSyncVersion = 0,
+  clearDrawingsTrigger = 0,
+  chartTheme = DEFAULT_THEME,
+  onChartReady
 }: ChartProps) {
   const chartContainerRef = useRef<HTMLDivElement>(null);
   
-  const cbRef = useRef({ onToolDeactivate, onDrawingsUpdate, onTick, onWatchlistUpdate, onCandleAccuracyUpdate, symbol });
+  const cbRef = useRef({ onToolDeactivate, onDrawingsUpdate, onTick, onWatchlistUpdate, onCandleAccuracyUpdate, symbol, isReplay, replayCutArmed, onReplayCutSelect, chartTheme });
   useEffect(() => {
-    cbRef.current = { onToolDeactivate, onDrawingsUpdate, onTick, onWatchlistUpdate, onCandleAccuracyUpdate, symbol };
-  }, [onToolDeactivate, onDrawingsUpdate, onTick, onWatchlistUpdate, onCandleAccuracyUpdate, symbol]);
+    cbRef.current = { onToolDeactivate, onDrawingsUpdate, onTick, onWatchlistUpdate, onCandleAccuracyUpdate, symbol, isReplay, replayCutArmed, onReplayCutSelect, chartTheme };
+  }, [onToolDeactivate, onDrawingsUpdate, onTick, onWatchlistUpdate, onCandleAccuracyUpdate, symbol, isReplay, replayCutArmed, onReplayCutSelect, chartTheme]);
 
   const wsRef = useRef<WebSocket | null>(null);
   const chartRef = useRef<IChartApi | null>(null);
   const seriesRef = useRef<ISeriesApi<"Candlestick"> | null>(null);
   const volumeSeriesRef = useRef<ISeriesApi<"Histogram"> | null>(null);
+  const seriesMarkersRef = useRef<any>(null);
+  const watermarkRef = useRef<any>(null);
   const drawingManagerRef = useRef<any>(null);
   const livePriceLinesRef = useRef<any[]>([]);
   
@@ -93,16 +132,24 @@ export default function ChartComponent({
   useEffect(() => {
     const updateCountdown = () => {
       const intervalSec = getBarIntervalSeconds(timeframe);
-      const nowSec = Math.floor(Date.now() / 1000);
+      const nowSec = isReplay && replayCursorMsc > 0
+        ? Math.floor(replayCursorMsc / 1000)
+        : Math.floor(Date.now() / 1000);
       const secRemaining = intervalSec - (nowSec % intervalSec);
-      const mins = Math.floor(secRemaining / 60);
+      const hrs = Math.floor(secRemaining / 3600);
+      const mins = Math.floor((secRemaining % 3600) / 60);
       const secs = secRemaining % 60;
-      setCandleCountdown(`${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`);
+      if (hrs > 0) {
+        setCandleCountdown(`${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`);
+      } else {
+        setCandleCountdown(`${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`);
+      }
     };
     updateCountdown();
+    if (isReplay) return;
     const timer = setInterval(updateCountdown, 1000);
     return () => clearInterval(timer);
-  }, [timeframe]);
+  }, [timeframe, isReplay, replayCursorMsc]);
 
   const selectedPositionRef = useRef<PositionTradeState | null>(null);
   const [selectedPosition, setSelectedPosition] = useState<PositionTradeState | null>(null);
@@ -114,8 +161,8 @@ export default function ChartComponent({
 
   const updateMarketStructure = useCallback((bars: any[]) => {
     if (!seriesRef.current || !showMarketStructure) {
-      if (seriesRef.current) {
-        try { (seriesRef.current as any).setMarkers([]); } catch (e) {}
+      if (seriesMarkersRef.current) {
+        try { seriesMarkersRef.current.setMarkers([]); } catch (e) {}
       }
       if (bosPriceLineRef.current && seriesRef.current) {
         try { seriesRef.current.removePriceLine(bosPriceLineRef.current); } catch (e) {}
@@ -128,6 +175,8 @@ export default function ChartComponent({
     const markers: any[] = [];
     const swingHighs: { time: number; price: number; isHH: boolean }[] = [];
     const swingLows: { time: number; price: number; isHL: boolean }[] = [];
+    const upCol = cbRef.current.chartTheme?.candles.upColor || '#089981';
+    const downCol = cbRef.current.chartTheme?.candles.downColor || '#f23645';
 
     const k = 2; // 5-bar fractal window (2 left, 1 center, 2 right)
     for (let i = k; i < bars.length - k; i++) {
@@ -145,7 +194,7 @@ export default function ChartComponent({
         markers.push({
           time: b.time,
           position: 'aboveBar',
-          color: isHH ? '#089981' : '#f23645',
+          color: isHH ? upCol : downCol,
           shape: 'circle',
           text: isHH ? 'HH' : 'LH'
         });
@@ -157,17 +206,19 @@ export default function ChartComponent({
         markers.push({
           time: b.time,
           position: 'belowBar',
-          color: isHL ? '#089981' : '#f23645',
+          color: isHL ? upCol : downCol,
           shape: 'circle',
           text: isHL ? 'HL' : 'LL'
         });
       }
     }
 
-    // Set markers on candle series
-    try {
-      (seriesRef.current as any).setMarkers(markers);
-    } catch (e) {}
+    // Set markers via v5 series markers primitive
+    if (seriesMarkersRef.current) {
+      try {
+        seriesMarkersRef.current.setMarkers(markers);
+      } catch (e) {}
+    }
 
     // Update active Break of Structure (BOS) Level Price Line
     const lastBar = bars[bars.length - 1];
@@ -183,7 +234,7 @@ export default function ChartComponent({
       if (lastHigh && lastBar && lastBar.close > lastHigh.price) {
         bosPriceLineRef.current = seriesRef.current.createPriceLine({
           price: lastHigh.price,
-          color: '#089981',
+          color: upCol,
           lineWidth: 1,
           lineStyle: 2, // Dashed
           axisLabelVisible: true,
@@ -192,7 +243,7 @@ export default function ChartComponent({
       } else if (lastLow && lastBar && lastBar.close < lastLow.price) {
         bosPriceLineRef.current = seriesRef.current.createPriceLine({
           price: lastLow.price,
-          color: '#f23645',
+          color: downCol,
           lineWidth: 1,
           lineStyle: 2, // Dashed
           axisLabelVisible: true,
@@ -263,7 +314,7 @@ export default function ChartComponent({
       lineWidth: 2,
       lineStyle: 0, // Solid
       axisLabelVisible: true,
-      title: `🎯 ${isLong ? 'BUY' : 'SELL'} ENTRY ${entry.toFixed(2)}`
+      title: `${isLong ? 'BUY' : 'SELL'} ENTRY ${entry.toFixed(2)}`
     });
 
     suggestedSlLineRef.current = series.createPriceLine({
@@ -272,7 +323,7 @@ export default function ChartComponent({
       lineWidth: 2,
       lineStyle: 2, // Dashed
       axisLabelVisible: true,
-      title: `🛑 STRUCTURAL SL ${sl.toFixed(2)}`
+      title: `STRUCTURAL SL ${sl.toFixed(2)}`
     });
 
     suggestedTpLineRef.current = series.createPriceLine({
@@ -281,7 +332,7 @@ export default function ChartComponent({
       lineWidth: 2,
       lineStyle: 2, // Dashed
       axisLabelVisible: true,
-      title: `🏆 TARGET TP ${tp.toFixed(2)} (1:${rrr} R:R)`
+      title: `TARGET TP ${tp.toFixed(2)} (1:${rrr} R:R)`
     });
 
     // 3. Add interactive LONG/SHRT position drawing box to DrawingManager canvas
@@ -675,46 +726,55 @@ export default function ChartComponent({
   useEffect(() => {
     if (!chartContainerRef.current) return;
 
-    // TradingView Dark theme layout
+    const initialTheme = cbRef.current.chartTheme || DEFAULT_THEME;
+    const gridVertCol = hexToRgba(initialTheme.chart.gridVertColor, initialTheme.chart.gridOpacity / 100);
+    const gridHorzCol = hexToRgba(initialTheme.chart.gridHorzColor, initialTheme.chart.gridOpacity / 100);
+
     const chart = createChart(chartContainerRef.current, {
       layout: {
-        background: { type: ColorType.Solid, color: '#131722' },
-        textColor: '#787b86',
+        background: initialTheme.chart.backgroundType === 'gradient'
+          ? { type: ColorType.VerticalGradient, topColor: initialTheme.chart.backgroundColor, bottomColor: initialTheme.chart.backgroundGradientBottom }
+          : { type: ColorType.Solid, color: initialTheme.chart.backgroundColor },
+        textColor: initialTheme.chart.textColor,
         fontSize: 11,
+        fontFamily: "'IBM Plex Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif",
       },
       grid: {
-        vertLines: { color: 'rgba(42, 46, 57, 0.4)' },
-        horzLines: { color: 'rgba(42, 46, 57, 0.4)' },
+        vertLines: { color: gridVertCol, visible: initialTheme.chart.gridVertVisible },
+        horzLines: { color: gridHorzCol, visible: initialTheme.chart.gridHorzVisible },
       },
       crosshair: {
         mode: 0,
         vertLine: {
-          color: '#787b86',
+          color: initialTheme.chart.crosshairColor,
           width: 1,
           style: 3,
-          labelBackgroundColor: '#1e222d',
+          labelBackgroundColor: initialTheme.chart.crosshairLabelBg,
         },
         horzLine: {
-          color: '#787b86',
+          color: initialTheme.chart.crosshairColor,
           width: 1,
           style: 3,
-          labelBackgroundColor: '#1e222d',
+          labelBackgroundColor: initialTheme.chart.crosshairLabelBg,
         },
       },
       rightPriceScale: {
-        borderColor: '#2a2e39',
+        borderColor: initialTheme.chart.scaleBorderColor,
         scaleMargins: {
           top: 0.1,
           bottom: 0.15,
         },
       },
       timeScale: {
-        borderColor: '#2a2e39',
+        borderColor: initialTheme.chart.scaleBorderColor,
         timeVisible: true,
         secondsVisible: false,
-        tickMarkFormatter: (time: any) => {
+        tickMarkFormatter: (time: any, tickMarkType?: number) => {
           if (!time) return '';
           const d = new Date(time * 1000);
+          if (tickMarkType === 0) return String(d.getUTCFullYear());
+          if (tickMarkType === 1) return d.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', year: '2-digit' });
+          if (tickMarkType === 2) return d.toLocaleDateString('en-US', { timeZone: 'UTC', month: 'short', day: 'numeric' });
           return d.toLocaleTimeString('en-US', { timeZone: 'UTC', hour12: false, hour: '2-digit', minute: '2-digit' });
         }
       },
@@ -722,7 +782,7 @@ export default function ChartComponent({
         timeFormatter: (time: any) => {
           if (!time) return '';
           const d = new Date(time * 1000);
-          return d.toLocaleString('en-US', { timeZone: 'UTC', hour12: false, month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+          return d.toLocaleString('en-US', { timeZone: 'UTC', hour12: false, year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
         }
       },
       width: chartContainerRef.current.clientWidth,
@@ -730,21 +790,51 @@ export default function ChartComponent({
     });
     
     chartRef.current = chart;
+    onChartReady?.(chart);
 
-    // Authentic TradingView Candle Colors
+    // Candlestick series styled via active ChartAppearanceTheme
     const mainSeries = chart.addSeries(CandlestickSeries, {
-      upColor: '#089981',
-      downColor: '#f23645',
-      borderVisible: true,
-      borderUpColor: '#089981',
-      borderDownColor: '#f23645',
-      wickUpColor: '#089981',
-      wickDownColor: '#f23645',
+      upColor: initialTheme.candles.hollowUp ? 'transparent' : initialTheme.candles.upColor,
+      downColor: initialTheme.candles.downColor,
+      borderVisible: initialTheme.candles.borderVisible || initialTheme.candles.hollowUp,
+      borderUpColor: initialTheme.candles.borderUpColor,
+      borderDownColor: initialTheme.candles.borderDownColor,
+      wickVisible: initialTheme.candles.wickVisible,
+      wickUpColor: initialTheme.candles.wickUpColor,
+      wickDownColor: initialTheme.candles.wickDownColor,
     });
     seriesRef.current = mainSeries;
 
+    try {
+      seriesMarkersRef.current = createSeriesMarkers(mainSeries, []);
+    } catch (e) {
+      console.warn("Series markers plugin init failed", e);
+    }
+
+    try {
+      const firstPane = chart.panes()[0];
+      if (firstPane) {
+        watermarkRef.current = createTextWatermark(firstPane, {
+          horzAlign: 'center',
+          vertAlign: 'center',
+          visible: initialTheme.chart.watermarkVisible,
+          lines: [
+            {
+              text: `${symbol.replace(/_/g, ' ')} · ${timeframe}`,
+              color: initialTheme.chart.watermarkColor,
+              fontSize: 42,
+              fontStyle: 'bold',
+              fontFamily: "'IBM Plex Sans', sans-serif",
+            }
+          ],
+        });
+      }
+    } catch (e) {
+      console.warn("Watermark init failed", e);
+    }
+
     const volumeSeries = chart.addSeries(HistogramSeries, {
-      color: 'rgba(8, 153, 129, 0.15)',
+      color: hexToRgba(initialTheme.candles.volumeUpColor, 0.16),
       priceFormat: { type: 'volume' },
       priceScaleId: '', 
     });
@@ -878,6 +968,12 @@ export default function ChartComponent({
       console.error("Drawing Manager init failed", e);
     }
 
+    chart.subscribeClick((param) => {
+      if (cbRef.current.replayCutArmed && param && param.time) {
+        cbRef.current.onReplayCutSelect?.(Number(param.time));
+      }
+    });
+
     // Subscribe to crosshair hover for live OHLC legend
     chart.subscribeCrosshairMove((param) => {
       if (!param || !param.time || !param.seriesData) {
@@ -908,14 +1004,110 @@ export default function ChartComponent({
         });
       }
     };
+    const resizeObserver = typeof ResizeObserver !== 'undefined'
+      ? new ResizeObserver(handleResize)
+      : null;
+    if (resizeObserver && chartContainerRef.current) {
+      resizeObserver.observe(chartContainerRef.current);
+    }
     window.addEventListener('resize', handleResize);
 
     return () => {
+      resizeObserver?.disconnect();
       window.removeEventListener('resize', handleResize);
       if (syncTimeout.current) clearTimeout(syncTimeout.current);
+      onChartReady?.(null);
       chart.remove();
     };
   }, []);
+
+  // Apply ChartAppearanceTheme live without recreating the chart or dropping drawings/scroll
+  useEffect(() => {
+    const chart = chartRef.current;
+    const series = seriesRef.current;
+    if (!chart || !series) return;
+
+    const gridVertCol = hexToRgba(chartTheme.chart.gridVertColor, chartTheme.chart.gridOpacity / 100);
+    const gridHorzCol = hexToRgba(chartTheme.chart.gridHorzColor, chartTheme.chart.gridOpacity / 100);
+
+    chart.applyOptions({
+      layout: {
+        background: chartTheme.chart.backgroundType === 'gradient'
+          ? {
+              type: ColorType.VerticalGradient,
+              topColor: chartTheme.chart.backgroundColor,
+              bottomColor: chartTheme.chart.backgroundGradientBottom,
+            }
+          : {
+              type: ColorType.Solid,
+              color: chartTheme.chart.backgroundColor,
+            },
+        textColor: chartTheme.chart.textColor,
+      },
+      grid: {
+        vertLines: { color: gridVertCol, visible: chartTheme.chart.gridVertVisible },
+        horzLines: { color: gridHorzCol, visible: chartTheme.chart.gridHorzVisible },
+      },
+      crosshair: {
+        vertLine: {
+          color: chartTheme.chart.crosshairColor,
+          labelBackgroundColor: chartTheme.chart.crosshairLabelBg,
+        },
+        horzLine: {
+          color: chartTheme.chart.crosshairColor,
+          labelBackgroundColor: chartTheme.chart.crosshairLabelBg,
+        },
+      },
+      rightPriceScale: { borderColor: chartTheme.chart.scaleBorderColor },
+      timeScale: { borderColor: chartTheme.chart.scaleBorderColor },
+    });
+
+    series.applyOptions({
+      upColor: chartTheme.candles.hollowUp ? 'transparent' : chartTheme.candles.upColor,
+      downColor: chartTheme.candles.downColor,
+      borderVisible: chartTheme.candles.borderVisible || chartTheme.candles.hollowUp,
+      borderUpColor: chartTheme.candles.borderUpColor,
+      borderDownColor: chartTheme.candles.borderDownColor,
+      wickVisible: chartTheme.candles.wickVisible,
+      wickUpColor: chartTheme.candles.wickUpColor,
+      wickDownColor: chartTheme.candles.wickDownColor,
+    });
+
+    if (watermarkRef.current) {
+      try {
+        watermarkRef.current.applyOptions({
+          visible: chartTheme.chart.watermarkVisible,
+          lines: [
+            {
+              text: `${symbol.replace(/_/g, ' ')} · ${timeframe}`,
+              color: chartTheme.chart.watermarkColor,
+              fontSize: 42,
+              fontStyle: 'bold',
+              fontFamily: "'IBM Plex Sans', sans-serif",
+            }
+          ],
+        });
+      } catch (e) {}
+    }
+
+    if (volumeSeriesRef.current && barsDataRef.current.length > 0) {
+      const volUp = hexToRgba(chartTheme.candles.volumeUpColor, 0.16);
+      const volDn = hexToRgba(chartTheme.candles.volumeDownColor, 0.16);
+      try {
+        volumeSeriesRef.current.setData(
+          barsDataRef.current.map((b: any) => ({
+            time: b.time,
+            value: b.volume ?? 0,
+            color: b.close >= b.open ? volUp : volDn,
+          }))
+        );
+      } catch (e) {}
+    }
+
+    if (barsDataRef.current.length > 0) {
+      updateMarketStructure(barsDataRef.current);
+    }
+  }, [chartTheme, symbol, timeframe, updateMarketStructure]);
 
   useEffect(() => {
     if (volumeSeriesRef.current) {
@@ -1093,7 +1285,7 @@ export default function ChartComponent({
       if (wsRef.current && (wsRef.current.readyState === WebSocket.OPEN || wsRef.current.readyState === WebSocket.CONNECTING)) {
         return;
       }
-      const ws = new WebSocket('ws://127.0.0.1:8000/replay/ws');
+      const ws = new WebSocket('ws://127.0.0.1:8002/replay/ws');
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -1107,13 +1299,17 @@ export default function ChartComponent({
           const msg = JSON.parse(event.data);
           if (msg.type === 'watchlist' && Array.isArray(msg.data)) {
             cbRef.current.onWatchlistUpdate?.(msg.data);
-            const curSymClean = (cbRef.current.symbol || '').replace(/_/g, ' ');
-            const currentItem = msg.data.find((x: any) => x.symbol === cbRef.current.symbol || (x.symbol && x.symbol.replace(/_/g, ' ') === curSymClean));
-            if (currentItem) {
-              setBidAsk({ bid: currentItem.bid, ask: currentItem.ask });
+            if (!cbRef.current.isReplay) {
+              const curSymClean = (cbRef.current.symbol || '').replace(/_/g, ' ');
+              const currentItem = msg.data.find((x: any) => x.symbol === cbRef.current.symbol || (x.symbol && x.symbol.replace(/_/g, ' ') === curSymClean));
+              if (currentItem) {
+                setBidAsk({ bid: currentItem.bid, ask: currentItem.ask });
+              }
             }
             return;
           }
+
+          if (cbRef.current.isReplay) return;
 
           if (msg.type === 'candles_verify' && Array.isArray(msg.bars)) {
             reconcileWithMt5(msg.bars);
@@ -1136,7 +1332,9 @@ export default function ChartComponent({
               volumeSeriesRef.current?.update({
                 time: candle.time,
                 value: candle.volume ?? 0,
-                color: candle.close >= candle.open ? 'rgba(8, 153, 129, 0.15)' : 'rgba(242, 54, 69, 0.15)'
+                color: candle.close >= candle.open
+                  ? hexToRgba(cbRef.current.chartTheme.candles.volumeUpColor, 0.16)
+                  : hexToRgba(cbRef.current.chartTheme.candles.volumeDownColor, 0.16)
               });
               cbRef.current.onTick?.(candle);
 
@@ -1183,15 +1381,17 @@ export default function ChartComponent({
     };
   }, []);
 
-  // Update stream subscription on symbol / timeframe switch without closing WebSocket
+  // Update stream subscription on symbol / timeframe switch without closing WebSocket (LIVE MODE ONLY)
   useEffect(() => {
+    if (isReplay) return;
     if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
       wsRef.current.send(JSON.stringify({ symbol, timeframe }));
     }
-  }, [symbol, timeframe]);
+  }, [symbol, timeframe, isReplay]);
 
-  // Fast candle loading and timeline lock on symbol / timeframe change
+  // Fast candle loading and timeline lock on symbol / timeframe change (LIVE MODE ONLY)
   useEffect(() => {
+    if (isReplay) return;
     let active = true;
     const abortController = new AbortController();
 
@@ -1218,7 +1418,7 @@ export default function ChartComponent({
 
       try {
         isRestoring.current = true;
-        const resBars = await fetch(`http://127.0.0.1:8000/bars?symbol=${symbol}&timeframe=${timeframe}&limit=2500`, { signal: abortController.signal });
+        const resBars = await fetch(`http://127.0.0.1:8002/bars?symbol=${symbol}&timeframe=${timeframe}&limit=2500`, { signal: abortController.signal });
         const data = await resBars.json().catch(() => []);
         
         if (!active) return;
@@ -1232,15 +1432,24 @@ export default function ChartComponent({
             close: d.close,
           }));
           
+          const volUp = hexToRgba(cbRef.current.chartTheme.candles.volumeUpColor, 0.16);
+          const volDn = hexToRgba(cbRef.current.chartTheme.candles.volumeDownColor, 0.16);
           const volumes = data.map((d: any) => ({
             time: d.time,
             value: d.volume,
-            color: d.close >= d.open ? 'rgba(8, 153, 129, 0.15)' : 'rgba(242, 54, 69, 0.15)'
+            color: d.close >= d.open ? volUp : volDn
           }));
 
           seriesRef.current?.setData(bars);
           volumeSeriesRef.current?.setData(volumes);
-          barsDataRef.current = bars;
+          barsDataRef.current = data.map((d: any) => ({
+            time: d.time,
+            open: d.open,
+            high: d.high,
+            low: d.low,
+            close: d.close,
+            volume: d.volume ?? 0,
+          }));
           updateMarketStructure(bars);
           if (suggestedTrade) {
             setTimeout(() => { applySuggestedTrade(suggestedTrade); }, 80);
@@ -1311,10 +1520,195 @@ export default function ChartComponent({
       active = false;
       abortController.abort();
     };
-  }, [symbol, timeframe]);
+  }, [symbol, timeframe, isReplay]);
+
+  // REPLAY MODE: Snapshot load (Cut, Timeframe Switch, Seek, Rewind)
+  const lastReplaySeqRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!isReplay || !seriesRef.current || !volumeSeriesRef.current) return;
+    if (!Array.isArray(replayBars) || replayBars.length === 0) return;
+    if (lastReplaySeqRef.current === replaySnapshotSeq && barsDataRef.current.length > 0) return;
+    lastReplaySeqRef.current = replaySnapshotSeq;
+
+    isRestoring.current = true;
+    const bars = replayBars.map((d: any) => ({
+      time: d.time, open: d.open, high: d.high, low: d.low, close: d.close,
+    }));
+    const volUp = hexToRgba(cbRef.current.chartTheme.candles.volumeUpColor, 0.16);
+    const volDn = hexToRgba(cbRef.current.chartTheme.candles.volumeDownColor, 0.16);
+    const volumes = replayBars.map((d: any) => ({
+      time: d.time, value: d.volume ?? 0,
+      color: d.close >= d.open ? volUp : volDn,
+    }));
+
+    seriesRef.current.setData(bars);
+    volumeSeriesRef.current.setData(volumes);
+    barsDataRef.current = replayBars.map((d: any) => ({
+      time: d.time, open: d.open, high: d.high, low: d.low, close: d.close, volume: d.volume ?? 0,
+    }));
+    updateMarketStructure(bars);
+
+    if (chartRef.current) {
+      try {
+        const ts = chartRef.current.timeScale();
+        const total = bars.length;
+        ts.setVisibleLogicalRange({ from: Math.max(0, total - 105), to: total + 14 });
+      } catch (e) {}
+    }
+
+    const lastBar = bars[bars.length - 1];
+    if (lastBar) {
+      latestBarRef.current = { time: lastBar.time, close: lastBar.close };
+      const chg = lastBar.close - lastBar.open;
+      const pct = lastBar.open ? (chg / lastBar.open) * 100 : 0;
+      setLegend({ open: lastBar.open, high: lastBar.high, low: lastBar.low, close: lastBar.close, change: chg, changePct: pct });
+    }
+    if (replayBidAsk && replayBidAsk.bid > 0) setBidAsk(replayBidAsk);
+
+    if (drawingManagerRef.current) {
+      drawingManagerRef.current.setInterval(undefined);
+      if (drawingManagerRef.current.drawings().length === 0) {
+        const saved = localStorage.getItem(`drawings_${symbol}`);
+        if (saved) { try { drawingManagerRef.current.importJSON(saved); } catch (e) {} }
+      }
+      setTimeout(() => {
+        try { drawingManagerRef.current?.redraw(); } catch (e) {}
+        isRestoring.current = false;
+      }, 60);
+    } else {
+      isRestoring.current = false;
+    }
+  }, [isReplay, replayBars, replaySnapshotSeq, symbol, updateMarketStructure, replayBidAsk]);
+
+  // REPLAY MODE: High-frequency O(1) incremental tick/candle stream updates
+  const lastReplayTickSeqRef = useRef<number>(-1);
+  useEffect(() => {
+    if (!isReplay || !replayTickUpdate || !seriesRef.current || !volumeSeriesRef.current) return;
+    if (replayTickUpdate.seq === lastReplayTickSeqRef.current) return;
+    lastReplayTickSeqRef.current = replayTickUpdate.seq;
+
+    if (replayTickUpdate.bid > 0 && replayTickUpdate.ask > 0) {
+      setBidAsk({ bid: replayTickUpdate.bid, ask: replayTickUpdate.ask });
+    }
+    const candles = replayTickUpdate.candles;
+    if (!Array.isArray(candles) || candles.length === 0) return;
+
+    for (const c of candles) {
+      if (!c || !c.time || c.close === undefined) continue;
+      try {
+        seriesRef.current.update({ time: c.time, open: c.open, high: c.high, low: c.low, close: c.close });
+        volumeSeriesRef.current.update({
+          time: c.time, value: c.volume ?? 0,
+          color: c.close >= c.open
+            ? hexToRgba(cbRef.current.chartTheme.candles.volumeUpColor, 0.16)
+            : hexToRgba(cbRef.current.chartTheme.candles.volumeDownColor, 0.16),
+        });
+        const arr = barsDataRef.current;
+        if (arr.length > 0) {
+          const lastIdx = arr.length - 1;
+          if (arr[lastIdx].time === c.time) arr[lastIdx] = c;
+          else if (c.time > arr[lastIdx].time) arr.push(c);
+        }
+      } catch (e) {}
+    }
+
+    const latest = candles[candles.length - 1];
+    if (latest) {
+      latestBarRef.current = { time: latest.time, close: latest.close };
+      cbRef.current.onTick?.(latest);
+      if (!isHoveringRef.current) {
+        const chg = latest.close - latest.open;
+        const pct = latest.open ? (chg / latest.open) * 100 : 0;
+        setLegend({ open: latest.open, high: latest.high, low: latest.low, close: latest.close, change: chg, changePct: pct });
+      }
+    }
+  }, [isReplay, replayTickUpdate]);
+
+  useEffect(() => {
+    if (isReplay && replayBidAsk && replayBidAsk.bid > 0) setBidAsk(replayBidAsk);
+  }, [isReplay, replayBidAsk]);
+
+  const lastSyncVerRef = useRef<number>(drawingsSyncVersion);
+  useEffect(() => {
+    if (!drawingManagerRef.current || drawingsSyncVersion === lastSyncVerRef.current) return;
+    lastSyncVerRef.current = drawingsSyncVersion;
+    const saved = localStorage.getItem(`drawings_${symbol}`);
+    const current = drawingManagerRef.current.exportJSON();
+    if (saved && saved !== current) {
+      isRestoring.current = true;
+      try {
+        drawingManagerRef.current.clear();
+        drawingManagerRef.current.importJSON(saved);
+        drawingManagerRef.current.redraw();
+      } catch (e) {}
+      setTimeout(() => { isRestoring.current = false; }, 120);
+    }
+  }, [drawingsSyncVersion, symbol]);
+
+  useEffect(() => {
+    const dm = drawingManagerRef.current;
+    if (!dm) return;
+    isRestoring.current = true;
+    try {
+      const list = dm.drawings() as any[];
+      for (const d of list) {
+        if (Boolean(d.locked) !== drawingsLocked) dm.update({ ...d, locked: drawingsLocked });
+      }
+      dm.redraw();
+    } catch (e) {}
+    setTimeout(() => { isRestoring.current = false; }, 100);
+  }, [drawingsLocked]);
+
+  const hiddenBackupRef = useRef<string | null>(null);
+  useEffect(() => {
+    const dm = drawingManagerRef.current;
+    if (!dm) return;
+    isRestoring.current = true;
+    try {
+      if (drawingsHidden) {
+        const cur = dm.exportJSON();
+        if (cur && cur !== '[]') hiddenBackupRef.current = cur;
+        dm.clear();
+        dm.redraw();
+      } else {
+        const restoreStr = hiddenBackupRef.current || localStorage.getItem(`drawings_${symbol}`);
+        if (restoreStr) {
+          dm.clear();
+          dm.importJSON(restoreStr);
+          dm.redraw();
+        }
+        hiddenBackupRef.current = null;
+      }
+    } catch (e) {}
+    setTimeout(() => { isRestoring.current = false; }, 120);
+  }, [drawingsHidden, symbol]);
+
+  const lastClearTriggerRef = useRef<number>(clearDrawingsTrigger);
+  useEffect(() => {
+    if (!drawingManagerRef.current || clearDrawingsTrigger === lastClearTriggerRef.current) return;
+    lastClearTriggerRef.current = clearDrawingsTrigger;
+    isRestoring.current = true;
+    try {
+      drawingManagerRef.current.clear();
+      drawingManagerRef.current.redraw();
+      localStorage.removeItem(`drawings_${symbol}`);
+      setSelectedDrawing(null);
+      updateSelectedPositionState(null);
+    } catch (e) {}
+    setTimeout(() => { isRestoring.current = false; }, 100);
+  }, [clearDrawingsTrigger, symbol, updateSelectedPositionState]);
 
   const isUp = legend ? legend.change >= 0 : true;
   const spreadPoints = bidAsk.bid && bidAsk.ask ? (bidAsk.ask - bidAsk.bid).toFixed(1) : '10.0';
+  const upCol = chartTheme.candles.upColor;
+  const downCol = chartTheme.candles.downColor;
+  const ohlcColor = isUp ? upCol : downCol;
+  const overlayBg = chartTheme.syncAppShell
+    ? 'var(--tv-bg-overlay)'
+    : hexToRgba(chartTheme.chart.backgroundColor, 0.92);
+  const overlayBorder = chartTheme.syncAppShell ? 'var(--tv-border)' : chartTheme.chart.scaleBorderColor;
+  const overlayText = chartTheme.syncAppShell ? 'var(--tv-text-primary)' : chartTheme.chart.textColor;
+  const overlayMuted = chartTheme.syncAppShell ? 'var(--tv-text-secondary)' : chartTheme.chart.textColor;
 
   return (
     <div style={{ width: '100%', height: '100%', position: 'relative', overflow: 'hidden' }}>
@@ -1330,39 +1724,40 @@ export default function ChartComponent({
         flexDirection: 'column',
         gap: '6px',
         fontSize: '12px',
-        fontFamily: '-apple-system, BlinkMacSystemFont, "Trebuchet MS", Roboto, sans-serif'
+        fontFamily: 'var(--tv-font-sans)'
       }}>
-        {/* Symbol header & live dot */}
+        {/* Symbol header & live/replay dot */}
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 600 }}>
           <div style={{
             width: '8px',
             height: '8px',
             borderRadius: '50%',
-            backgroundColor: '#089981',
-            boxShadow: '0 0 6px #089981'
+            backgroundColor: isReplay ? 'var(--tv-warn)' : upCol,
+            boxShadow: isReplay ? '0 0 6px var(--tv-warn)' : `0 0 6px ${upCol}`
           }} />
-          <span style={{ color: '#d1d4dc', fontSize: '13px' }}>
-            {symbol.replace('_', ' ')} · {timeframe} · Weltrade Synthetics
+          <span style={{ color: overlayText, fontSize: '13px' }}>
+            {symbol.replace(/_/g, ' ')} · {timeframe} · {isReplay ? 'Tick Replay' : 'Weltrade Synthetics'}
           </span>
           <span style={{
             fontSize: '10px',
             padding: '1px 5px',
             borderRadius: '3px',
-            backgroundColor: '#2a2e39',
-            color: '#787b86'
+            backgroundColor: isReplay ? 'var(--tv-warn-bg)' : 'var(--tv-bg-tertiary)',
+            color: isReplay ? 'var(--tv-warn)' : overlayMuted,
+            fontWeight: isReplay ? 700 : 500
           }}>
-            INDEX
+            {isReplay ? 'REPLAY' : 'INDEX'}
           </span>
         </div>
 
         {/* OHLC Values Bar with Live Bar Countdown */}
         {legend && (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#787b86', fontSize: '12px', flexWrap: 'wrap' }}>
-            <span>O <span style={{ color: isUp ? '#089981' : '#f23645' }}>{legend.open.toFixed(2)}</span></span>
-            <span>H <span style={{ color: isUp ? '#089981' : '#f23645' }}>{legend.high.toFixed(2)}</span></span>
-            <span>L <span style={{ color: isUp ? '#089981' : '#f23645' }}>{legend.low.toFixed(2)}</span></span>
-            <span>C <span style={{ color: isUp ? '#089981' : '#f23645' }}>{legend.close.toFixed(2)}</span></span>
-            <span style={{ color: isUp ? '#089981' : '#f23645', fontWeight: 600 }}>
+          <div className="tabular-nums" style={{ display: 'flex', alignItems: 'center', gap: '8px', color: overlayMuted, fontSize: '12px', flexWrap: 'wrap', fontFamily: 'var(--tv-font-mono)' }}>
+            <span>O <span style={{ color: ohlcColor }}>{legend.open.toFixed(2)}</span></span>
+            <span>H <span style={{ color: ohlcColor }}>{legend.high.toFixed(2)}</span></span>
+            <span>L <span style={{ color: ohlcColor }}>{legend.low.toFixed(2)}</span></span>
+            <span>C <span style={{ color: ohlcColor }}>{legend.close.toFixed(2)}</span></span>
+            <span style={{ color: ohlcColor, fontWeight: 600 }}>
               {isUp ? '+' : ''}{legend.change.toFixed(2)} ({isUp ? '+' : ''}{legend.changePct.toFixed(2)}%)
             </span>
             <span style={{
@@ -1371,14 +1766,14 @@ export default function ChartComponent({
               gap: '4px',
               padding: '1px 6px',
               borderRadius: '4px',
-              backgroundColor: 'rgba(41, 98, 255, 0.12)',
-              border: '1px solid rgba(41, 98, 255, 0.3)',
-              color: '#2962ff',
+              backgroundColor: 'var(--tv-accent-bg)',
+              border: '1px solid var(--tv-accent)',
+              color: 'var(--tv-accent)',
               fontSize: '11px',
               fontWeight: 700,
-              fontFamily: 'monospace'
+              fontFamily: 'var(--tv-font-mono)'
             }} title="Time remaining until current bar close">
-              ⏱ {candleCountdown}
+              {candleCountdown}
             </span>
           </div>
         )}
@@ -1388,20 +1783,20 @@ export default function ChartComponent({
           <div style={{
             display: 'flex',
             alignItems: 'center',
-            marginTop: '6px',
+            marginTop: '4px',
             pointerEvents: 'auto',
-            background: '#131722',
-            border: '1px solid #2a2e39',
+            background: overlayBg,
+            border: `1px solid ${overlayBorder}`,
             borderRadius: '6px',
             padding: '2px',
-            boxShadow: '0 4px 14px rgba(0,0,0,0.45)',
+            boxShadow: 'var(--tv-shadow-sm)',
             width: 'fit-content'
           }}>
             {/* SELL Button */}
             <button
               onClick={() => spawnPosition('Sell')}
               style={{
-                background: '#f23645',
+                background: downCol,
                 color: '#fff',
                 border: 'none',
                 borderRadius: '4px',
@@ -1417,7 +1812,7 @@ export default function ChartComponent({
               onMouseLeave={(e) => (e.currentTarget.style.opacity = '1')}
               title="Create Short / Sell Plan with Visual SL & TP"
             >
-              <span style={{ fontSize: '13px', fontWeight: 800, fontFamily: 'monospace' }}>
+              <span className="tabular-nums" style={{ fontSize: '13px', fontWeight: 700, fontFamily: 'var(--tv-font-mono)' }}>
                 {bidAsk.bid > 0 ? bidAsk.bid.toFixed(2) : (legend ? legend.close.toFixed(2) : '-')}
               </span>
               <span style={{ fontSize: '9px', opacity: 0.9, fontWeight: 700, letterSpacing: '0.5px' }}>SELL</span>
@@ -1435,20 +1830,22 @@ export default function ChartComponent({
                 type="text"
                 value={lotSize}
                 onChange={(e) => setLotSize(e.target.value)}
+                className="tabular-nums"
                 style={{
-                  width: '42px',
-                  background: '#1e222d',
-                  border: '1px solid #363a45',
+                  width: '44px',
+                  background: 'var(--tv-bg-input)',
+                  border: '1px solid var(--tv-border)',
                   borderRadius: '3px',
-                  color: '#d1d4dc',
+                  color: 'var(--tv-text-primary)',
                   fontSize: '11px',
                   fontWeight: 600,
                   textAlign: 'center',
-                  padding: '2px 0'
+                  padding: '2px 0',
+                  fontFamily: 'var(--tv-font-mono)'
                 }}
                 title="Lot Size"
               />
-              <span style={{ fontSize: '9px', color: '#787b86', marginTop: '2px', fontFamily: 'monospace' }}>
+              <span className="tabular-nums" style={{ fontSize: '9px', color: overlayMuted, marginTop: '2px', fontFamily: 'var(--tv-font-mono)' }}>
                 {spreadPoints}
               </span>
             </div>
@@ -1457,8 +1854,8 @@ export default function ChartComponent({
             <button
               onClick={() => spawnPosition('Buy')}
               style={{
-                background: '#2962ff',
-                color: '#fff',
+                background: 'var(--tv-accent)',
+                color: 'var(--tv-text-on-accent)',
                 border: 'none',
                 borderRadius: '4px',
                 padding: '4px 12px',
@@ -1473,7 +1870,7 @@ export default function ChartComponent({
               onMouseLeave={(e) => (e.currentTarget.style.opacity = '1')}
               title="Create Long / Buy Plan with Visual SL & TP"
             >
-              <span style={{ fontSize: '13px', fontWeight: 800, fontFamily: 'monospace' }}>
+              <span className="tabular-nums" style={{ fontSize: '13px', fontWeight: 700, fontFamily: 'var(--tv-font-mono)' }}>
                 {bidAsk.ask > 0 ? bidAsk.ask.toFixed(2) : (legend ? (legend.close + 2).toFixed(2) : '-')}
               </span>
               <span style={{ fontSize: '9px', opacity: 0.9, fontWeight: 700, letterSpacing: '0.5px' }}>BUY</span>
@@ -1490,20 +1887,20 @@ export default function ChartComponent({
           left: '50%',
           transform: 'translateX(-50%)',
           zIndex: 14,
-          backgroundColor: 'rgba(19, 23, 34, 0.96)',
-          border: `1px solid ${selectedPosition.kind === 'long-position' ? '#089981' : '#f23645'}`,
+          backgroundColor: overlayBg,
+          border: `1px solid ${selectedPosition.kind === 'long-position' ? upCol : downCol}`,
           borderRadius: '6px',
           padding: '5px 14px',
-          boxShadow: '0 4px 16px rgba(0,0,0,0.6)',
+          boxShadow: 'var(--tv-shadow-md)',
           display: 'flex',
           alignItems: 'center',
           gap: '12px',
           fontSize: '11px',
-          fontFamily: 'system-ui, -apple-system, sans-serif'
+          fontFamily: 'var(--tv-font-sans)'
         }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
             <span style={{
-              backgroundColor: selectedPosition.kind === 'long-position' ? '#089981' : '#f23645',
+              backgroundColor: selectedPosition.kind === 'long-position' ? upCol : downCol,
               color: '#fff',
               borderRadius: '3px',
               padding: '1px 6px',
@@ -1512,15 +1909,15 @@ export default function ChartComponent({
             }}>
               {selectedPosition.kind === 'long-position' ? 'LONG PLAN' : 'SHORT PLAN'}
             </span>
-            <span style={{ color: '#fff', fontWeight: 700 }}>{symbol.replace('_', ' ')}</span>
+            <span style={{ color: 'var(--tv-text-primary)', fontWeight: 700 }}>{symbol.replace('_', ' ')}</span>
           </div>
-          <span style={{ color: '#787b86' }}>|</span>
-          <div><span style={{ color: '#787b86' }}>ENTRY: </span><span style={{ color: '#2962ff', fontWeight: 700 }}>{selectedPosition.entry.toFixed(2)}</span></div>
-          <div><span style={{ color: '#787b86' }}>SL: </span><span style={{ color: '#f23645', fontWeight: 700 }}>{selectedPosition.sl.toFixed(2)}</span></div>
-          <div><span style={{ color: '#787b86' }}>TP: </span><span style={{ color: '#089981', fontWeight: 700 }}>{selectedPosition.tp.toFixed(2)}</span></div>
+          <span style={{ color: 'var(--tv-text-muted)' }}>|</span>
+          <div className="tabular-nums"><span style={{ color: 'var(--tv-text-secondary)' }}>ENTRY: </span><span style={{ color: 'var(--tv-accent)', fontWeight: 700 }}>{selectedPosition.entry.toFixed(2)}</span></div>
+          <div className="tabular-nums"><span style={{ color: 'var(--tv-text-secondary)' }}>SL: </span><span style={{ color: downCol, fontWeight: 700 }}>{selectedPosition.sl.toFixed(2)}</span></div>
+          <div className="tabular-nums"><span style={{ color: 'var(--tv-text-secondary)' }}>TP: </span><span style={{ color: upCol, fontWeight: 700 }}>{selectedPosition.tp.toFixed(2)}</span></div>
           <span style={{
-            backgroundColor: 'rgba(8, 153, 129, 0.18)',
-            color: '#089981',
+            backgroundColor: hexToRgba(upCol, 0.16),
+            color: upCol,
             borderRadius: '4px',
             padding: '2px 8px',
             fontWeight: 800
@@ -1535,7 +1932,7 @@ export default function ChartComponent({
             style={{
               background: 'transparent',
               border: 'none',
-              color: '#787b86',
+              color: 'var(--tv-text-secondary)',
               cursor: 'pointer',
               padding: '2px 4px',
               fontSize: '12px',
@@ -1551,7 +1948,7 @@ export default function ChartComponent({
       )}
 
       {/* TradingView Right-Scale Floating Candle Countdown Pill */}
-      <div style={{
+      <div className="tabular-nums" style={{
         position: 'absolute',
         right: '72px',
         top: '12px',
@@ -1559,19 +1956,19 @@ export default function ChartComponent({
         display: 'flex',
         alignItems: 'center',
         gap: '6px',
-        backgroundColor: '#131722',
-        border: '1px solid #2a2e39',
+        backgroundColor: overlayBg,
+        border: `1px solid ${overlayBorder}`,
         borderRadius: '4px',
         padding: '3px 8px',
-        color: '#089981',
+        color: upCol,
         fontSize: '11px',
         fontWeight: 700,
-        fontFamily: 'monospace',
-        boxShadow: '0 2px 8px rgba(0,0,0,0.4)',
+        fontFamily: 'var(--tv-font-mono)',
+        boxShadow: 'var(--tv-shadow-sm)',
         pointerEvents: 'none'
       }}>
-        <span style={{ color: '#787b86', fontSize: '10px' }}>CLOSE IN:</span>
-        <span style={{ color: '#089981' }}>{candleCountdown}</span>
+        <span style={{ color: overlayMuted, fontSize: '10px' }}>CLOSE IN:</span>
+        <span style={{ color: upCol }}>{candleCountdown}</span>
       </div>
 
       {/* Floating TradingView Drawing Formatting Toolbar */}
@@ -1587,6 +1984,19 @@ export default function ChartComponent({
         />
       )}
 
+      {isReplay && replayCutArmed && (
+        <div style={{
+          position: 'absolute', top: '14px', left: '50%', transform: 'translateX(-50%)',
+          zIndex: 35, backgroundColor: 'var(--tv-warn)', color: '#000',
+          borderRadius: '6px', padding: '6px 14px', fontSize: '12px', fontWeight: 700,
+          boxShadow: 'var(--tv-shadow-md)', pointerEvents: 'none', letterSpacing: '0.2px',
+          display: 'inline-flex', alignItems: 'center', gap: '6px'
+        }}>
+          <Scissors size={14} />
+          <span>Click any candle to cut replay here (Esc to cancel)</span>
+        </div>
+      )}
+
       {/* Floating TradingView Trade Confirmation Card for Position Tools */}
       {selectedPosition && (
         <TradeConfirmationCard
@@ -1595,6 +2005,7 @@ export default function ChartComponent({
           timeframe={timeframe}
           initialVolume={lotSize}
           positions={positions}
+          isReplay={isReplay}
           onUpdateSl={handleUpdateSl}
           onUpdateTp={handleUpdateTp}
           onUpdateEntry={handleUpdateEntry}
@@ -1605,7 +2016,10 @@ export default function ChartComponent({
       )}
 
       {/* Main Chart Container */}
-      <div ref={chartContainerRef} style={{ width: '100%', height: '100%', position: 'absolute' }} />
+      <div
+        ref={chartContainerRef}
+        style={{ width: '100%', height: '100%', position: 'absolute', cursor: replayCutArmed ? 'crosshair' : 'default' }}
+      />
     </div>
   );
 }

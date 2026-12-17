@@ -7,8 +7,21 @@ Write-Host "   WELTRADE SYNTHETICS TRADING TERMINAL - FULL DEPENDENCY INSTALLER"
 Write-Host "============================================================================" -ForegroundColor Cyan
 Write-Host ""
 
-Write-Host "[1/4] Checking Python installation..." -ForegroundColor Yellow
-python --version
+$PyExe = "python"
+$PyArgs = @()
+foreach ($ver in @("-3.14", "-3.13", "-3.12")) {
+    try {
+        & py $ver --version 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            $PyExe = "py"
+            $PyArgs = @($ver)
+            break
+        }
+    } catch {}
+}
+
+Write-Host "[1/4] Checking Python installation ($PyExe $($PyArgs -join ' '))..." -ForegroundColor Yellow
+& $PyExe @PyArgs --version
 
 Write-Host ""
 Write-Host "[2/4] Checking Node.js & npm installation..." -ForegroundColor Yellow
@@ -16,14 +29,14 @@ node --version
 npm.cmd --version
 
 Write-Host ""
-Write-Host "[3/4] Installing Backend Python packages (MetaTrader5, FastAPI, Uvicorn, Playwright)..." -ForegroundColor Yellow
+Write-Host "[3/4] Installing Backend Python packages (MetaTrader5, FastAPI, PyArrow, Polars, Playwright)..." -ForegroundColor Yellow
 Set-Location (Join-Path $RootDir "backend")
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+& $PyExe @PyArgs -m pip install --upgrade pip
+& $PyExe @PyArgs -m pip install -r requirements.txt
 
 Write-Host ""
 Write-Host "[3b/4] Installing Playwright Chromium for Weltrade Safe Vault automation..." -ForegroundColor Yellow
-python -m playwright install chromium
+& $PyExe @PyArgs -m playwright install chromium
 
 Write-Host ""
 Write-Host "[4/4] Installing Frontend Node.js packages (React, Lightweight Charts, Lucide, Vite)..." -ForegroundColor Yellow

@@ -1,3 +1,4 @@
+import os
 import threading
 import queue
 import concurrent.futures
@@ -5,41 +6,59 @@ import MetaTrader5 as mt5
 import asyncio
 import time
 
+DEFAULT_MT5_PATHS = [
+    os.environ.get("MT5_TERMINAL_PATH", ""),
+    r"C:\Program Files\Weltrade MT5 Terminal\terminal64.exe",
+    r"C:\Program Files\MetaTrader 5\terminal64.exe",
+]
+
+
+def _init_mt5() -> bool:
+    for candidate in DEFAULT_MT5_PATHS:
+        if candidate and os.path.exists(candidate):
+            if mt5.initialize(path=candidate, timeout=15000):
+                return True
+    return mt5.initialize(timeout=15000)
+
+
 class MT5Worker:
     def __init__(self):
         self.cmd_queue = queue.Queue()
         self.worker_thread = threading.Thread(target=self._run, daemon=True)
         self.connected = False
+        self.yield_to_downloader = False
         self.symbols_info = {}
 
     def start(self):
-        self.worker_thread.start()
+        if not self.worker_thread.is_alive():
+            self.worker_thread.start()
 
     def _run(self):
         # Initial connection
-        self.connected = mt5.initialize()
+        self.connected = _init_mt5()
         if self.connected:
             print("MT5Worker: Initialized MT5 successfully.")
         else:
-            print("MT5Worker: Failed to initialize MT5.")
+            print(f"MT5Worker: Failed to initialize MT5: {mt5.last_error()}")
 
         last_health_check = time.time()
 
         while True:
             try:
-                # 5-second health check
+                # 5-second health check (skip while isolated tick downloader owns MT5 IPC)
                 if time.time() - last_health_check > 5:
                     last_health_check = time.time()
-                    if self.connected:
-                        info = mt5.terminal_info()
-                        if info is None:
-                            self.connected = False
-                            print("MT5Worker: Lost connection to MT5.")
-                    else:
-                        print("MT5Worker: Attempting to reconnect...")
-                        self.connected = mt5.initialize()
+                    if not self.yield_to_downloader:
                         if self.connected:
-                            print("MT5Worker: Reconnected to MT5.")
+                            info = mt5.terminal_info()
+                            if info is None:
+                                self.connected = False
+                                print("MT5Worker: Lost connection to MT5.")
+                        else:
+                            print("MT5Worker: Attempting to reconnect...")
+                            self.connected = _init_mt5()
+                            if self.connected:
+                                print("MT5Worker: Reconnected to MT5.")
 
                 # Wait for a command with a short timeout to allow health checks
                 cmd, args, kwargs, future = self.cmd_queue.get(timeout=1.0)
